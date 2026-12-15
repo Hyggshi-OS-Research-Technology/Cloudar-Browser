@@ -1,19 +1,31 @@
 #include "BrowserTabWidget.h"
+#include "BrowserSidebar.h"
 #include "FaviconStore.h"
+#include "TabDragPreview.h"
 #include "TabPreviewPopup.h"
 #include "WebExtensionManager.h"
 #include "ClassicTheme.h"
 #include "Language.h"
+#include "PerformanceProfile.h"
 #include "ThemeManager.h"
 
 #include <QWebEnginePage>
 #include <QWebEngineNewWindowRequest>
 #include <QWebEngineFullScreenRequest>
+#include <QApplication>
+#include <QCursor>
 #include <QToolButton>
 #include <QGraphicsOpacityEffect>
 #include <QPropertyAnimation>
 #include <QTimer>
 #include <QMouseEvent>
+#include <QKeyEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QRegularExpression>
 #include <QTabBar>
 #include <QPainter>
 #include <QPen>
@@ -27,6 +39,8 @@
 #include <QLabel>
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QScreen>
+#include <QSettings>
 #include <cmath>
 
 namespace {
@@ -34,11 +48,350 @@ constexpr int kThumbnailWidth = 240;
 constexpr int kThumbnailHeight = 150;
 constexpr int kHoverDelayMs = 450;
 constexpr int kThumbnailRefreshMs = 2000;
+constexpr int kStripTearOffMargin = 26;
+
+class BrowserTabBar : public QTabBar
+{
+public:
+    explicit BrowserTabBar(BrowserTabWidget *owner)
+        : QTabBar(owner), m_owner(owner)
+    {
+        setAcceptDrops(true);
+    }
+
+    ~BrowserTabBar() override
+    {
+        qApp->removeEventFilter(this);
+        if (m_preview) {
+            m_preview->hide();
+            delete m_preview;
+            m_preview = nullptr;
+        }
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (m_tearOffActive && event->type() == QEvent::KeyPress) {
+            auto *ke = static_cast<QKeyEvent *>(event);
+            if (ke->key() == Qt::Key_Escape) {
+                cancelTearOff();
+                return true;
+            }
+        }
+        Q_UNUSED(watched);
+        return false;
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && m_owner) {
+            const int idx = tabAt(event->pos());
+            if (idx >= 0) {
+                m_draggedWidget = m_owner->widget(idx);
+                m_pressGlobalPos = event->globalPosition().toPoint();
+                m_tearOffActive = false;
+            }
+        }
+        QTabBar::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (m_draggedWidget && (event->buttons() & Qt::LeftButton) && m_owner) {
+            const QPoint localPos = event->pos();
+            const QPoint globalPos = event->globalPosition().toPoint();
+            const bool tearOffEnabled =
+                QSettings().value(QStringLiteral("browser/tabTearOffEnabled"), true).toBool();
+
+            const int dragDist = (globalPos - m_pressGlobalPos).manhattanLength();
+            const bool farOutsideStrip =
+                localPos.y() < -kStripTearOffMargin || localPos.y() > height() + kStripTearOffMargin;
+            const bool outsideWindow =
+                window() && !window()->frameGeometry().contains(globalPos);
+
+            if (!m_tearOffActive && tearOffEnabled
+                && dragDist >= QApplication::startDragDistance() * 2
+                && (farOutsideStrip || outsideWindow)) {
+                const int idx = m_owner->indexOf(m_draggedWidget);
+                if (idx >= 0) {
+                    // End QTabBar's internal horizontal drag cleanly before detaching.
+                    QMouseEvent synthRelease(QEvent::MouseButtonRelease, event->position(),
+                                             event->globalPosition(), Qt::LeftButton,
+                                             Qt::NoButton, event->modifiers());
+                    QTabBar::mouseReleaseEvent(&synthRelease);
+
+                    m_tearOffActive = true;
+                    qApp->installEventFilter(this);
+                    m_owner->hidePreview();
+                    ensurePreview(idx);
+                    updateTearOffPreview(globalPos);
+                    event->accept();
+                    return;
+                }
+            }
+
+            if (m_tearOffActive) {
+                updateTearOffPreview(globalPos);
+                event->accept();
+                return;
+            }
+        }
+        QTabBar::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (m_tearOffActive && m_owner && m_draggedWidget) {
+            const QPoint globalPos = event->globalPosition().toPoint();
+            const QPoint localPos = mapFromGlobal(globalPos);
+            const int idx = m_owner->indexOf(m_draggedWidget);
+            const bool backOnOwnStrip = rect().adjusted(-4, -8, 4, 8).contains(localPos);
+
+            const TabDragRegistry::DropTarget target = backOnOwnStrip
+                ? TabDragRegistry::DropTarget{}
+                : TabDragRegistry::findDropTarget(globalPos, m_owner);
+            int targetInsertIdx = -1;
+            if (target.tabs && target.onSidebar && target.sidebar) {
+                targetInsertIdx = target.sidebar->dropIndexAtGlobalPos(globalPos);
+            } else if (target.tabs && target.tabs->tabBar()) {
+                const QPoint inBar = target.tabs->tabBar()->mapFromGlobal(globalPos);
+                const int hovered = target.tabs->tabBar()->tabAt(inBar);
+                targetInsertIdx = (hovered >= 0) ? hovered : target.tabs->count();
+            }
+
+            stopPreview();
+            TabDragRegistry::clearAllIndicators(m_owner);
+            qApp->removeEventFilter(this);
+            m_tearOffActive = false;
+            m_draggedWidget = nullptr;
+
+            if (idx >= 0) {
+                if (backOnOwnStrip) {
+                    const int hovered = tabAt(localPos);
+                    const int dest = (hovered >= 0) ? hovered : (m_owner->count() - 1);
+                    if (dest >= 0 && dest != idx) {
+                        moveTab(idx, dest);
+                        m_owner->setCurrentIndex(dest);
+                    }
+                    m_owner->repositionNewTabButton();
+                } else if (target.tabs) {
+                    emit m_owner->tabMergeRequested(idx, target.tabs, targetInsertIdx);
+                } else {
+                    emit m_owner->tabTearOffRequested(idx, globalPos);
+                }
+            }
+            event->accept();
+            return;
+        }
+
+        m_draggedWidget = nullptr;
+        m_tearOffActive = false;
+        QTabBar::mouseReleaseEvent(event);
+    }
+
+private:
+    void ensurePreview(int idx)
+    {
+        if (!m_preview)
+            m_preview = new TabDragPreview();
+        BrowserTabWidget::TabSnapshot snap;
+        m_owner->snapshotTab(idx, &snap);
+        m_preview->setTabData(snap.icon, snap.title, snap.url, m_owner->tabThumbnail(idx));
+        m_preview->setMode(TabDragPreview::Mode::NewWindowCard);
+        m_preview->show();
+    }
+
+    void updateTearOffPreview(const QPoint &globalPos)
+    {
+        TabDragRegistry::clearAllIndicators(m_owner);
+        const QPoint localPos = mapFromGlobal(globalPos);
+        const bool backOnOwnStrip = rect().adjusted(-4, -8, 4, 8).contains(localPos);
+        if (backOnOwnStrip) {
+            if (m_preview) {
+                m_preview->setMode(TabDragPreview::Mode::TabPill);
+                m_preview->setTargetWindowHint(true);
+                m_preview->followCursor(globalPos);
+                m_preview->raise();
+            }
+            return;
+        }
+
+        const TabDragRegistry::DropTarget target =
+            TabDragRegistry::findDropTarget(globalPos, m_owner);
+        if (target.sidebar && target.onSidebar)
+            target.sidebar->showExternalDropIndicatorAtGlobalPos(globalPos);
+        if (m_preview) {
+            m_preview->setMode(TabDragPreview::Mode::NewWindowCard);
+            m_preview->setTargetWindowHint(target.tabs != nullptr);
+            m_preview->followCursor(globalPos);
+            m_preview->raise();
+        }
+    }
+
+    void stopPreview()
+    {
+        if (m_preview)
+            m_preview->hide();
+    }
+
+    void cancelTearOff()
+    {
+        stopPreview();
+        TabDragRegistry::clearAllIndicators(m_owner);
+        qApp->removeEventFilter(this);
+        m_tearOffActive = false;
+        m_draggedWidget = nullptr;
+    }
+
+    void updateExternalDropTarget(const QPoint &pos)
+    {
+        int insertIdx = count();
+        int indicatorX = 1;
+        for (int i = 0; i < count(); ++i) {
+            const QRect r = tabRect(i);
+            if (pos.x() < r.center().x()) {
+                insertIdx = i;
+                indicatorX = qMax(1, r.left());
+                break;
+            }
+            indicatorX = qMin(width() - 2, r.right());
+        }
+        m_dropInsertIndex = insertIdx;
+        m_dropIndicatorX = indicatorX;
+        update();
+    }
+
+    void clearExternalDropTarget()
+    {
+        if (m_dropIndicatorX >= 0 || m_dropInsertIndex >= 0) {
+            m_dropIndicatorX = -1;
+            m_dropInsertIndex = -1;
+            update();
+        }
+    }
+
+    void dragEnterEvent(QDragEnterEvent *event) override
+    {
+        const QMimeData *mime = event->mimeData();
+        if (mime && !mime->hasFormat(QStringLiteral("application/x-cloudar-tab"))
+            && BrowserTabWidget::urlFromMimeData(mime).isValid()) {
+            updateExternalDropTarget(event->position().toPoint());
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            return;
+        }
+        QTabBar::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent *event) override
+    {
+        const QMimeData *mime = event->mimeData();
+        if (mime && !mime->hasFormat(QStringLiteral("application/x-cloudar-tab"))
+            && BrowserTabWidget::urlFromMimeData(mime).isValid()) {
+            updateExternalDropTarget(event->position().toPoint());
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            return;
+        }
+        QTabBar::dragMoveEvent(event);
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent *event) override
+    {
+        clearExternalDropTarget();
+        QTabBar::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        const QMimeData *mime = event->mimeData();
+        const QUrl dropped = BrowserTabWidget::urlFromMimeData(mime);
+        if (mime && !mime->hasFormat(QStringLiteral("application/x-cloudar-tab"))
+            && dropped.isValid() && m_owner) {
+            updateExternalDropTarget(event->position().toPoint());
+            const int targetIndex = m_dropInsertIndex;
+            clearExternalDropTarget();
+            QWebEngineView *view = m_owner->addNewTab(dropped, true);
+            const int newIdx = m_owner->indexOf(view);
+            if (targetIndex >= 0 && targetIndex < newIdx)
+                moveTab(newIdx, targetIndex);
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            return;
+        }
+        clearExternalDropTarget();
+        QTabBar::dropEvent(event);
+    }
+
+    void paintEvent(QPaintEvent *event) override
+    {
+        QTabBar::paintEvent(event);
+        if (m_dropIndicatorX >= 0) {
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing, false);
+            QPen pen(palette().color(QPalette::Highlight), 2);
+            p.setPen(pen);
+            p.drawLine(m_dropIndicatorX, 4, m_dropIndicatorX, height() - 4);
+        }
+    }
+
+    BrowserTabWidget *m_owner;
+    QPointer<QWidget> m_draggedWidget;
+    QPoint m_pressGlobalPos;
+    bool m_tearOffActive = false;
+    TabDragPreview *m_preview = nullptr;
+    int m_dropIndicatorX = -1;
+    int m_dropInsertIndex = -1;
+};
+} // namespace
+
+QUrl BrowserTabWidget::urlFromMimeData(const QMimeData *mime)
+{
+    if (!mime)
+        return {};
+
+    if (mime->hasUrls()) {
+        for (const QUrl &u : mime->urls()) {
+            if (!u.isValid() || u.isEmpty())
+                continue;
+            const QString scheme = u.scheme().toLower();
+            if (scheme == QLatin1String("http") || scheme == QLatin1String("https")
+                || scheme == QLatin1String("file") || scheme == QLatin1String("ftp")
+                || scheme == QLatin1String("cloudar") || scheme == QLatin1String("data")) {
+                return u;
+            }
+        }
+    }
+
+    if (mime->hasText()) {
+        const QString trimmed = mime->text().trimmed();
+        if (trimmed.isEmpty())
+            return {};
+        static const QRegularExpression wsRe(QStringLiteral("\\s"));
+        if (!wsRe.match(trimmed).hasMatch()
+            && (trimmed.contains(QLatin1String("://"))
+                || trimmed.startsWith(QLatin1String("cloudar:"))
+                || trimmed.contains(QLatin1Char('.')))) {
+            const QUrl candidate = QUrl::fromUserInput(trimmed);
+            if (candidate.isValid() && !candidate.scheme().isEmpty())
+                return candidate;
+        }
+        QString templateUrl = QSettings().value(
+            QStringLiteral("browser/searchEngine"),
+            QStringLiteral("https://duckduckgo.com/?q=%s")).toString();
+        templateUrl.replace(QStringLiteral("%s"),
+                            QString::fromLatin1(QUrl::toPercentEncoding(trimmed)));
+        return QUrl(templateUrl);
+    }
+
+    return {};
 }
 
 BrowserTabWidget::BrowserTabWidget(QWebEngineProfile *profile, QWebChannel *channel, QWidget *parent)
     : QTabWidget(parent), m_profile(profile), m_channel(channel)
 {
+    setTabBar(new BrowserTabBar(this));
     setTabsClosable(true);
     // QTabBar draws the default close button as the style's own tiny cross,
     // which on a dark sheet is a grey smudge and never follows the light/dark
@@ -94,10 +447,14 @@ BrowserTabWidget::BrowserTabWidget(QWebEngineProfile *profile, QWebChannel *chan
         // A slept tab's placeholder is not a web view: waking it rebuilds the
         // real page in place, and the resulting currentChanged() call lands
         // back here with a proper QWebEngineView.
-        if (m_sleptUrls.contains(index)) {
-            const QUrl sleptUrl(m_sleptUrls.value(index));
-            QMetaObject::invokeMethod(this, [this, index]() { reopenTabAt(index); },
-                                      Qt::QueuedConnection);
+        QWidget *tabWidget = widget(index);
+        if (tabWidget && m_sleptUrls.contains(tabWidget)) {
+            const QUrl sleptUrl(m_sleptUrls.value(tabWidget));
+            QMetaObject::invokeMethod(this, [this, tabWidget]() {
+                const int idx = indexOf(tabWidget);
+                if (idx >= 0)
+                    reopenTabAt(idx);
+            }, Qt::QueuedConnection);
             emit urlChangedForCurrentTab(sleptUrl);
             return;
         }
@@ -131,6 +488,11 @@ BrowserTabWidget::BrowserTabWidget(QWebEngineProfile *profile, QWebChannel *chan
     tabBar()->installEventFilter(this);
 
     repositionNewTabButton();
+}
+
+BrowserTabWidget::~BrowserTabWidget()
+{
+    TabDragRegistry::unregisterSurface(this);
 }
 
 bool BrowserTabWidget::eventFilter(QObject *watched, QEvent *event)
@@ -229,34 +591,44 @@ void BrowserTabWidget::captureThumbnail(QWebEngineView *view)
 
 void BrowserTabWidget::showPreviewForTab(int index)
 {
+    if (!QSettings().value(QStringLiteral("browser/tabHoverPreview"), true).toBool())
+        return;
     if (index < 0 || index >= count())
         return;
 
+    const auto positionPopup = [this, index]() {
+        const QRect tabRect = tabBar()->tabRect(index);
+        QPoint anchor = tabBar()->mapToGlobal(QPoint(tabRect.left(), tabRect.bottom() + 6));
+        if (const QScreen *screen = QGuiApplication::screenAt(anchor)) {
+            const QRect avail = screen->availableGeometry();
+            const QSize sz = m_previewPopup->sizeHint().expandedTo(m_previewPopup->size());
+            anchor.setX(qBound(avail.left(), anchor.x(), avail.right() - sz.width() + 1));
+            anchor.setY(qBound(avail.top(), anchor.y(), avail.bottom() - sz.height() + 1));
+        }
+        m_previewPopup->move(anchor);
+        m_previewPopup->fadeIn();
+    };
+
     // A slept tab still deserves a hover card — it just has no live view to
     // read a URL from, so fall back to the URL we remembered.
-    if (m_sleptUrls.contains(index)) {
+    QWidget *w = widget(index);
+    if (w && m_sleptUrls.contains(w)) {
         m_previewPopup->setContent(QPixmap(), tabText(index),
-                                    QUrl(m_sleptUrls.value(index)),
-                                    QStringLiteral("sleeping"));
-        const QRect sleptRect = tabBar()->tabRect(index);
-        m_previewPopup->move(tabBar()->mapToGlobal(QPoint(sleptRect.left(), sleptRect.bottom() + 6)));
-        m_previewPopup->fadeIn();
+                                   QUrl(m_sleptUrls.value(w)),
+                                   QStringLiteral("sleeping"));
+        positionPopup();
         return;
     }
 
-    auto *view = qobject_cast<QWebEngineView *>(widget(index));
+    auto *view = qobject_cast<QWebEngineView *>(w);
     if (!view)
         return;
 
     const bool active = (index == currentIndex());
     m_previewPopup->setContent(tabThumbnail(index), tabText(index), view->url(),
-                                active ? QStringLiteral("active")
-                                       : QStringLiteral("background"));
-
-    const QRect tabRect = tabBar()->tabRect(index);
-    const QPoint anchor = tabBar()->mapToGlobal(QPoint(tabRect.left(), tabRect.bottom() + 6));
-    m_previewPopup->move(anchor);
-    m_previewPopup->fadeIn();
+                               active ? QStringLiteral("active")
+                                      : QStringLiteral("background"));
+    positionPopup();
 }
 
 void BrowserTabWidget::dismissPreview()
@@ -406,6 +778,8 @@ void BrowserTabWidget::wireView(QWebEngineView *view)
 
 void BrowserTabWidget::animateIn(QWidget *view)
 {
+    if (!view || !PerformanceProfile::animationsEnabled())
+        return;
     auto *effect = new QGraphicsOpacityEffect(view);
     view->setGraphicsEffect(effect);
 
@@ -507,23 +881,19 @@ void BrowserTabWidget::closeTabAt(int index)
         m_thumbnails.remove(view);
         if (m_lastCurrentView == view)
             m_lastCurrentView = nullptr;
+    } else if (m_sleptUrls.contains(w)) {
+        const QString sleptUrl = m_sleptUrls.take(w);
+        if (!sleptUrl.isEmpty() && sleptUrl != QLatin1String("cloudar://newtab")
+            && sleptUrl != QLatin1String("browser://newtab")) {
+            m_closedTabUrls.prepend(sleptUrl);
+            if (m_closedTabUrls.size() > 25)
+                m_closedTabUrls.removeLast();
+        }
     }
     if (index == m_hoveredTabIndex) {
         m_hoveredTabIndex = -1;
         m_previewTimer->stop();
         dismissPreview();
-    }
-
-    // Sleeping tabs are tracked by index, so every index above the closed
-    // one shifts down by one.
-    if (!m_sleptUrls.isEmpty()) {
-        QHash<int, QString> shifted;
-        for (auto it = m_sleptUrls.constBegin(); it != m_sleptUrls.constEnd(); ++it) {
-            if (it.key() == index)
-                continue;
-            shifted.insert(it.key() > index ? it.key() - 1 : it.key(), it.value());
-        }
-        m_sleptUrls = shifted;
     }
 
     removeTab(index);
@@ -545,18 +915,44 @@ bool BrowserTabWidget::snapshotTab(int index, TabSnapshot *snapshot) const
     snapshot->title = tabText(index);
     snapshot->icon = tabIcon(index);
 
-    // A slept tab keeps its URL on the side (see m_sleptUrls) but has no page.
-    if (m_sleptUrls.contains(index)) {
-        snapshot->url = QUrl(m_sleptUrls.value(index));
+    QWidget *w = widget(index);
+    if (w && m_sleptUrls.contains(w)) {
+        snapshot->url = QUrl(m_sleptUrls.value(w));
         return !snapshot->url.isEmpty();
     }
 
-    auto *view = qobject_cast<QWebEngineView *>(widget(index));
+    auto *view = qobject_cast<QWebEngineView *>(w);
     if (!view)
         return false;
 
     snapshot->url = view->url();
     return !snapshot->url.isEmpty();
+}
+
+QWebEngineView *BrowserTabWidget::insertSnapshotTab(const TabSnapshot &snapshot,
+                                                    int insertIndex, bool makeCurrent)
+{
+    if (!snapshot.url.isValid() || snapshot.url.isEmpty())
+        return nullptr;
+    QWebEngineView *view = addNewTab(snapshot.url, makeCurrent);
+    if (!view)
+        return nullptr;
+    const int createdIndex = indexOf(view);
+    if (insertIndex >= 0 && insertIndex < count() && createdIndex != insertIndex) {
+        tabBar()->moveTab(createdIndex, insertIndex);
+        if (makeCurrent)
+            setCurrentIndex(insertIndex);
+    }
+    const int finalIdx = indexOf(view);
+    if (finalIdx >= 0) {
+        if (!snapshot.title.isEmpty())
+            setTabText(finalIdx, snapshot.title);
+        if (!snapshot.icon.isNull())
+            setTabIcon(finalIdx, snapshot.icon);
+    }
+    repositionNewTabButton();
+    emit tabsChanged();
+    return view;
 }
 
 QWebEngineView *BrowserTabWidget::currentView() const
@@ -578,15 +974,16 @@ QStringList BrowserTabWidget::openUrls() const
 {
     QStringList urls;
     for (int i = 0; i < count(); ++i) {
+        QWidget *w = widget(i);
         // A slept tab has no QWebEngineView, but its URL is remembered and is
         // still part of the session the user expects to get back.
-        if (m_sleptUrls.contains(i)) {
-            const QUrl slept(m_sleptUrls.value(i));
+        if (w && m_sleptUrls.contains(w)) {
+            const QUrl slept(m_sleptUrls.value(w));
             if (slept.isValid() && !slept.isEmpty())
                 urls.append(slept.toString());
             continue;
         }
-        if (auto *view = qobject_cast<QWebEngineView *>(widget(i))) {
+        if (auto *view = qobject_cast<QWebEngineView *>(w)) {
             const QUrl url = view->url();
             // An empty URL is a transient construction state, not a useful
             // session entry.
@@ -648,9 +1045,10 @@ bool BrowserTabWidget::closeTabForExtension(int index)
 
 QString BrowserTabWidget::urlForTabIndex(int index) const
 {
-    if (m_sleptUrls.contains(index))
-        return m_sleptUrls.value(index);
-    auto *view = qobject_cast<QWebEngineView *>(widget(index));
+    QWidget *w = widget(index);
+    if (w && m_sleptUrls.contains(w))
+        return m_sleptUrls.value(w);
+    auto *view = qobject_cast<QWebEngineView *>(w);
     return view ? view->url().toString() : QString();
 }
 
@@ -767,17 +1165,19 @@ void BrowserTabWidget::reopenClosedTab()
 
 bool BrowserTabWidget::isTabSlept(int index) const
 {
-    return m_sleptUrls.contains(index);
+    QWidget *w = widget(index);
+    return w && m_sleptUrls.contains(w);
 }
 
 bool BrowserTabWidget::sleepTab(int index)
 {
     if (index < 0 || index >= count() || index == currentIndex())
         return false;
-    if (m_sleptUrls.contains(index))
+    QWidget *existing = widget(index);
+    if (existing && m_sleptUrls.contains(existing))
         return false; // already asleep
 
-    auto *view = qobject_cast<QWebEngineView *>(widget(index));
+    auto *view = qobject_cast<QWebEngineView *>(existing);
     if (!view)
         return false;
 
@@ -788,12 +1188,12 @@ bool BrowserTabWidget::sleepTab(int index)
     const QString title = tabText(index);
     const QIcon icon = tabIcon(index);
 
-    m_sleptUrls.insert(index, url.toString());
     m_thumbnails.remove(view);
 
     // A lightweight stand-in that keeps the tab visually present in both the
     // strip and the vertical sidebar, with a hint explaining what happened.
     auto *placeholder = new QWidget(this);
+    m_sleptUrls.insert(placeholder, url.toString());
     auto *layout = new QVBoxLayout(placeholder);
     layout->setContentsMargins(24, 24, 24, 24);
     layout->setSpacing(10);
@@ -835,17 +1235,16 @@ bool BrowserTabWidget::sleepTab(int index)
 
 bool BrowserTabWidget::reopenTabAt(int index)
 {
-    if (!m_sleptUrls.contains(index))
-        return false;
-    const QUrl url(m_sleptUrls.take(index));
     if (index < 0 || index >= count())
         return false;
-
     QWidget *placeholder = widget(index);
+    if (!placeholder || !m_sleptUrls.contains(placeholder))
+        return false;
+    const QUrl url(m_sleptUrls.take(placeholder));
+
     const QString title = tabText(index);
     removeTab(index);
-    if (placeholder)
-        placeholder->deleteLater();
+    placeholder->deleteLater();
 
     auto *view = addNewTab(url, true);
     if (!view)
@@ -870,6 +1269,8 @@ void BrowserTabWidget::retranslate()
         const QString current = tabText(i);
         if (current == QLatin1String("New Tab") || current.isEmpty())
             setTabText(i, get_text("new_tab_title"));
+        if (QWidget *btn = tabBar()->tabButton(i, QTabBar::RightSide))
+            btn->setToolTip(get_text("tab_close"));
     }
     repositionNewTabButton();
 }
@@ -879,21 +1280,28 @@ void BrowserTabWidget::showTabContextMenu(int index, const QPoint &globalPos)
     if (index < 0 || index >= count())
         return;
 
-    auto *view = qobject_cast<QWebEngineView *>(widget(index));
-    if (!view)
+    QWidget *w = widget(index);
+    auto *view = qobject_cast<QWebEngineView *>(w);
+    const bool slept = w && m_sleptUrls.contains(w);
+    if (!view && !slept)
         return;
+
+    const QUrl tabUrl = slept ? QUrl(m_sleptUrls.value(w)) : view->url();
 
     QMenu menu(this);
 
     QAction *newTabRight = menu.addAction(tr("New tab to the right"));
-    QAction *reload = menu.addAction(tr("Reload"));
-    reload->setShortcut(QKeySequence::Refresh);
+    QAction *reload = menu.addAction(slept ? tr("Reload this tab") : tr("Reload"));
+    if (!slept)
+        reload->setShortcut(QKeySequence::Refresh);
     QAction *dup = menu.addAction(tr("Duplicate tab"));
 
     menu.addSeparator();
 
-    const bool isMuted = view->page() ? view->page()->isAudioMuted() : false;
-    QAction *mute = menu.addAction(isMuted ? tr("Unmute tab") : tr("Mute tab"));
+    QAction *mute = nullptr;
+    const bool isMuted = (view && view->page()) ? view->page()->isAudioMuted() : false;
+    if (view)
+        mute = menu.addAction(isMuted ? tr("Unmute tab") : tr("Mute tab"));
     QAction *copyUrl = menu.addAction(tr("Copy link address"));
 
     menu.addSeparator();
@@ -927,18 +1335,21 @@ void BrowserTabWidget::showTabContextMenu(int index, const QPoint &globalPos)
             tabBar()->moveTab(newIdx, index + 1);
         }
     } else if (chosen == reload) {
-        view->reload();
+        if (slept)
+            setCurrentIndex(index);
+        else if (view)
+            view->reload();
     } else if (chosen == dup) {
-        auto *newView = addNewTab(view->url(), true);
+        auto *newView = addNewTab(tabUrl, true);
         int newIdx = indexOf(newView);
         if (newIdx != -1 && newIdx != index + 1) {
             tabBar()->moveTab(newIdx, index + 1);
         }
-    } else if (chosen == mute) {
-        if (view->page())
+    } else if (mute && chosen == mute) {
+        if (view && view->page())
             view->page()->setAudioMuted(!isMuted);
     } else if (chosen == copyUrl) {
-        QGuiApplication::clipboard()->setText(view->url().toString());
+        QGuiApplication::clipboard()->setText(tabUrl.toString());
     } else if (chosen == close) {
         closeTabAt(index);
     } else if (chosen == closeOthers) {

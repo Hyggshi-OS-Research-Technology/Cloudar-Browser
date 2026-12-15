@@ -1,6 +1,7 @@
 #include "BrowserSidebar.h"
 #include "BrowserTabWidget.h"
 #include "ClassicTheme.h"
+#include "TabDragPreview.h"
 #include "ThemeManager.h"
 #include "Language.h"
 
@@ -16,6 +17,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMimeData>
+#include <QSettings>
 #include <QToolButton>
 #include <QWebEngineView>
 #include <QStyle>
@@ -104,14 +106,9 @@ public:
         );
         layout->addWidget(m_thumbnailLabel);
 
-        auto *divider = new QFrame(this);
-        divider->setFrameShape(QFrame::HLine);
-        divider->setStyleSheet(
-        // A white 8% hairline is invisible on a light surface: it assumes the
-        // dark card. The border colour works in both.
-        QStringLiteral("background: %1; max-height: 1px; min-height: 1px; border: none;")
-            .arg(colors.border.name()));
-        layout->addWidget(divider);
+        m_divider = new QFrame(this);
+        m_divider->setFrameShape(QFrame::HLine);
+        layout->addWidget(m_divider);
 
         auto *footerLayout = new QHBoxLayout;
         footerLayout->setContentsMargins(0, 2, 0, 0);
@@ -122,17 +119,42 @@ public:
         footerLayout->addWidget(m_stateIcon);
 
         m_stateLabel = new QLabel(this);
-        m_stateLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
-                                        .arg(colors.dim.name()));
         footerLayout->addWidget(m_stateLabel);
         footerLayout->addStretch();
         layout->addLayout(footerLayout);
+
+        applyColors();
+        connect(&ThemeManager::instance(), &ThemeManager::colorModeChanged,
+                this, [this](bool) { applyColors(); });
 
         auto *shadow = new QGraphicsDropShadowEffect(this);
         shadow->setBlurRadius(24);
         shadow->setColor(QColor(0, 0, 0, 200));
         shadow->setOffset(0, 4);
         setGraphicsEffect(shadow);
+    }
+
+    void applyColors()
+    {
+        const Theme::PopupColors colors = Theme::popupColors();
+        m_titleLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 13px; font-weight: 700; background: transparent;")
+                .arg(colors.text.name()));
+        m_domainLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
+                .arg(colors.dim.name()));
+        m_thumbnailLabel->setStyleSheet(
+            QStringLiteral("background-color: %1; border-radius: 4px; border: 1px solid %2;")
+                .arg(colors.placeholder.name(), colors.border.name()));
+        if (m_divider) {
+            m_divider->setStyleSheet(
+                QStringLiteral("background: %1; max-height: 1px; min-height: 1px; border: none;")
+                    .arg(colors.border.name()));
+        }
+        m_stateLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
+                .arg(colors.dim.name()));
+        update();
     }
 
     void setTabInfo(const QString &title, const QUrl &url, const QPixmap &thumbnail,
@@ -212,6 +234,7 @@ private:
     QLabel *m_titleLabel;
     QLabel *m_domainLabel;
     QLabel *m_thumbnailLabel;
+    QFrame *m_divider = nullptr;
     QLabel *m_stateIcon;
     QLabel *m_stateLabel;
 };
@@ -309,7 +332,8 @@ protected:
             m_closeButton->setFixedSize(26, 26);
             m_closeButton->setVisible(true);
 
-            if (m_hoverCard && m_tabs) {
+            if (m_hoverCard && m_tabs
+                && QSettings().value(QStringLiteral("browser/tabHoverPreview"), true).toBool()) {
                 const QPixmap thumbnail = m_tabs->tabThumbnail(m_index);
                 const bool slept = m_tabs->isTabSlept(m_index);
                 const bool active = (m_tabs->currentIndex() == m_index);
@@ -628,11 +652,46 @@ void BrowserSidebar::clearDropIndicator()
         m_dropIndicator->hide();
 }
 
+// ---------------------------------------------------------------------------
+// External drop indicator API — used by BrowserTabBar tear-off gestures
+// ---------------------------------------------------------------------------
+void BrowserSidebar::showExternalDropIndicatorAtGlobalPos(const QPoint &globalPos)
+{
+    updateDropIndicator(mapFromGlobal(globalPos));
+}
+
+void BrowserSidebar::clearExternalDropIndicator()
+{
+    clearDropIndicator();
+}
+
+int BrowserSidebar::dropIndexAtGlobalPos(const QPoint &globalPos) const
+{
+    if (!m_tabList || m_tabList->count() == 0)
+        return 0;
+    const QPoint inList = m_tabList->mapFromGlobal(globalPos);
+    // Find which row gap the cursor is closest to.
+    for (int i = 0; i < m_tabList->count(); ++i) {
+        const QRect r = m_tabList->visualItemRect(m_tabList->item(i));
+        if (inList.y() < r.center().y())
+            return i;
+    }
+    return m_tabList->count();
+}
+
 void BrowserSidebar::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (m_dragActive && event->mimeData() && event->mimeData()->hasFormat(QString::fromLatin1(kTabMimeType))) {
+    const QMimeData *mime = event->mimeData();
+    if (m_dragActive && mime && mime->hasFormat(QString::fromLatin1(kTabMimeType))) {
         updateDropIndicator(event->position().toPoint());
         event->acceptProposedAction();
+        return;
+    }
+    if (mime && !mime->hasFormat(QString::fromLatin1(kTabMimeType))
+        && BrowserTabWidget::urlFromMimeData(mime).isValid()) {
+        updateDropIndicator(event->position().toPoint());
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
         return;
     }
     QFrame::dragEnterEvent(event);
@@ -640,9 +699,17 @@ void BrowserSidebar::dragEnterEvent(QDragEnterEvent *event)
 
 void BrowserSidebar::dragMoveEvent(QDragMoveEvent *event)
 {
-    if (m_dragActive && event->mimeData() && event->mimeData()->hasFormat(QString::fromLatin1(kTabMimeType))) {
+    const QMimeData *mime = event->mimeData();
+    if (m_dragActive && mime && mime->hasFormat(QString::fromLatin1(kTabMimeType))) {
         updateDropIndicator(event->position().toPoint());
         event->acceptProposedAction();
+        return;
+    }
+    if (mime && !mime->hasFormat(QString::fromLatin1(kTabMimeType))
+        && BrowserTabWidget::urlFromMimeData(mime).isValid()) {
+        updateDropIndicator(event->position().toPoint());
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
         return;
     }
     QFrame::dragMoveEvent(event);
@@ -656,8 +723,25 @@ void BrowserSidebar::dragLeaveEvent(QDragLeaveEvent *event)
 
 void BrowserSidebar::dropEvent(QDropEvent *event)
 {
-    if (!m_dragActive || !event->mimeData()
-        || !event->mimeData()->hasFormat(QString::fromLatin1(kTabMimeType))) {
+    const QMimeData *mime = event->mimeData();
+    if (mime && !mime->hasFormat(QString::fromLatin1(kTabMimeType))) {
+        const QUrl dropped = BrowserTabWidget::urlFromMimeData(mime);
+        if (dropped.isValid() && m_tabs) {
+            const QPoint inList = m_tabList->mapFrom(this, event->position().toPoint());
+            const int gap = m_tabList ? gapForPosition(m_tabList, inList.y()) : m_tabs->count();
+            clearDropIndicator();
+            QWebEngineView *view = m_tabs->addNewTab(dropped, true);
+            const int newIdx = m_tabs->indexOf(view);
+            if (gap >= 0 && gap < newIdx && m_tabs->tabBar())
+                m_tabs->tabBar()->moveTab(newIdx, gap);
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            return;
+        }
+    }
+
+    if (!m_dragActive || !mime || !mime->hasFormat(QString::fromLatin1(kTabMimeType))) {
+        clearDropIndicator();
         QFrame::dropEvent(event);
         return;
     }
@@ -709,17 +793,29 @@ void BrowserSidebar::beginTabDrag(int index, QWidget *rowWidget)
     m_dragActive = false;
 
     if (!m_droppedInList) {
-        // Released over the page area, the toolbar or another application. Only
-        // a release outside this window's frame is a tear-off; anything inside
-        // it is a cancelled drag, which is what dropping a tab on its own page
-        // has always meant in a browser.
-        const QRect frame = window()->frameGeometry();
-        if (!frame.contains(QCursor::pos())) {
-            // Queued on purpose: the handler creates a window and, when this was
-            // the last tab, closes this one — which would delete the sidebar
-            // whose beginTabDrag() call is still on the stack.
-            QMetaObject::invokeMethod(this, [this, index]() { emit tabTearOffRequested(index); },
-                                      Qt::QueuedConnection);
+        const QPoint cursorPos = QCursor::pos();
+        const bool tearOffEnabled =
+            QSettings().value(QStringLiteral("browser/tabTearOffEnabled"), true).toBool();
+        const TabDragRegistry::DropTarget target =
+            TabDragRegistry::findDropTarget(cursorPos, m_tabs);
+
+        if (tearOffEnabled && target.tabs) {
+            int insertIdx = -1;
+            if (target.onSidebar && target.sidebar) {
+                insertIdx = target.sidebar->dropIndexAtGlobalPos(cursorPos);
+            } else if (target.tabs->tabBar()) {
+                const QPoint inBar = target.tabs->tabBar()->mapFromGlobal(cursorPos);
+                const int hovered = target.tabs->tabBar()->tabAt(inBar);
+                insertIdx = (hovered >= 0) ? hovered : target.tabs->count();
+            }
+            BrowserTabWidget *targetTabs = target.tabs;
+            QMetaObject::invokeMethod(this, [this, index, targetTabs, insertIdx]() {
+                emit tabMergeRequested(index, targetTabs, insertIdx);
+            }, Qt::QueuedConnection);
+        } else if (tearOffEnabled && !window()->frameGeometry().contains(cursorPos)) {
+            QMetaObject::invokeMethod(this, [this, index, cursorPos]() {
+                emit tabTearOffRequested(index, cursorPos);
+            }, Qt::QueuedConnection);
         }
     }
 

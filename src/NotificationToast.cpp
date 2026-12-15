@@ -3,9 +3,12 @@
 #include "ClassicTheme.h"
 #include "ThemeManager.h"
 
+#include <QEnterEvent>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QToolButton>
 #include <QWebEngineNotification>
 
 NotificationToast::NotificationToast(QWidget *parent) : QFrame(parent)
@@ -13,6 +16,7 @@ NotificationToast::NotificationToast(QWidget *parent) : QFrame(parent)
     // The rounded corners come from paintEvent(), so the widget itself must not
     // paint a rectangle behind them.
     setAttribute(Qt::WA_TranslucentBackground, true);
+    setAttribute(Qt::WA_Hover, true);
     setCursor(Qt::PointingHandCursor);
     setFocusPolicy(Qt::NoFocus);
 }
@@ -25,6 +29,54 @@ void NotificationToast::setNotification(std::shared_ptr<QWebEngineNotification> 
 QWebEngineNotification *NotificationToast::notification() const
 {
     return m_notification.get();
+}
+
+void NotificationToast::setClickCallback(std::function<void()> callback)
+{
+    m_clickCallback = std::move(callback);
+}
+
+void NotificationToast::setContentWidgets(QLabel *title, QLabel *body, QLabel *origin, QToolButton *closeBtn)
+{
+    m_titleLabel = title;
+    m_bodyLabel = body;
+    m_originLabel = origin;
+    m_closeButton = closeBtn;
+    restyle();
+}
+
+void NotificationToast::restyle()
+{
+    const ThemeManager::Palette pal = ThemeManager::instance().palette();
+    const bool classic = Theme::current() == Theme::ThemeStyle::Classic;
+    const Theme::PopupColors colors = Theme::popupColors();
+    const QColor textCol = classic ? colors.text : pal.text;
+    const QColor dimCol = classic ? colors.dim : pal.dim;
+    const QColor hoverCol = classic ? QColor("#e4eefb") : pal.hover;
+
+    if (m_titleLabel) {
+        m_titleLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-weight: 600; font-size: 12px; background: transparent;")
+                .arg(textCol.name()));
+    }
+    if (m_bodyLabel) {
+        m_bodyLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 12px; background: transparent;")
+                .arg(dimCol.name()));
+    }
+    if (m_originLabel) {
+        m_originLabel->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 10px; background: transparent;")
+                .arg(dimCol.name()));
+    }
+    if (m_closeButton) {
+        m_closeButton->setIcon(Theme::icon(QStringLiteral("close"), 12));
+        m_closeButton->setStyleSheet(
+            QStringLiteral("QToolButton { border: none; background: transparent; }"
+                           "QToolButton:hover { background: %1; border-radius: 4px; }")
+                .arg(hoverCol.name()));
+    }
+    update();
 }
 
 void NotificationToast::dismiss()
@@ -44,23 +96,36 @@ void NotificationToast::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const ThemeManager::Palette pal = ThemeManager::instance().palette();
+    const Theme::PopupColors popup = Theme::popupColors();
     const bool classic = Theme::current() == Theme::ThemeStyle::Classic;
-    // A Win32 tooltip has near-square corners; the modern chrome rounds.
     const qreal radius = classic ? 3.0 : 10.0;
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
 
-    // A subtle shadow stand-in: a darker rounded rect offset by one pixel. A
-    // real QGraphicsDropShadowEffect would mean a render-to-texture per toast,
-    // and the Legacy CPU tier is exactly where that hurts.
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(0, 0, 0, 38));
     p.drawRoundedRect(box.translated(0, 1), radius, radius);
 
     QPainterPath path;
     path.addRoundedRect(box, radius, radius);
-    p.setBrush(pal.chrome);
-    p.setPen(QPen(pal.border, 1));
+    p.setBrush(classic ? popup.surface : pal.chrome);
+    const QColor borderCol = m_hovered ? ThemeManager::instance().accentColor()
+                                       : (classic ? popup.border : pal.border);
+    p.setPen(QPen(borderCol, 1));
     p.drawPath(path);
+}
+
+void NotificationToast::enterEvent(QEnterEvent *event)
+{
+    m_hovered = true;
+    update();
+    QFrame::enterEvent(event);
+}
+
+void NotificationToast::leaveEvent(QEvent *event)
+{
+    m_hovered = false;
+    update();
+    QFrame::leaveEvent(event);
 }
 
 void NotificationToast::mousePressEvent(QMouseEvent *event)
@@ -76,12 +141,10 @@ void NotificationToast::mouseReleaseEvent(QMouseEvent *event)
                           && rect().contains(event->pos());
     m_pressed = false;
     if (activate) {
-        // The page's click() handler: this is what tells the site the user acted
-        // on the notification, and on most sites it is the notification click
-        // that focuses the relevant thread. The card then goes away, which also
-        // fires close() — the same sequence Chrome runs.
         if (m_notification)
             m_notification->click();
+        if (m_clickCallback)
+            m_clickCallback();
         emit activated();
         dismiss();
         event->accept();

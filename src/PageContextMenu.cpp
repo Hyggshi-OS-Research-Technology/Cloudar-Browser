@@ -7,6 +7,9 @@
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMenu>
 #include <QWebEngineContextMenuRequest>
 #include <QWebEnginePage>
@@ -48,6 +51,46 @@ void PageContextMenu::showAt(const QPoint &pos)
             || pageUrl.scheme() == QLatin1String("browser")
             || pageUrl.scheme() == QLatin1String("light");
 
+    QStringList activeContexts{QStringLiteral("page")};
+    if (onLink) activeContexts << QStringLiteral("link");
+    if (onImage) activeContexts << QStringLiteral("image");
+    if (onVideo) activeContexts << QStringLiteral("video");
+    if (onEditable) activeContexts << QStringLiteral("editable");
+    if (onSelection) activeContexts << QStringLiteral("selection");
+
+    auto buildInfoJson = [&]() -> QString {
+        QJsonObject info;
+        info.insert(QStringLiteral("pageUrl"), pageUrl.toString());
+        info.insert(QStringLiteral("editable"), onEditable);
+        if (onLink) info.insert(QStringLiteral("linkUrl"), request->linkUrl().toString());
+        if (onImage || onVideo) info.insert(QStringLiteral("srcUrl"), request->mediaUrl().toString());
+        if (onSelection) info.insert(QStringLiteral("selectionText"), request->selectedText());
+        return QString::fromUtf8(QJsonDocument(info).toJson(QJsonDocument::Compact));
+    };
+
+    auto execWithExtensions = [&]() -> QAction * {
+        QHash<QAction *, ExtensionMenuItem> extActions;
+        if (m_extensionMenuProvider && !internal) {
+            const QList<ExtensionMenuItem> items = m_extensionMenuProvider(activeContexts);
+            if (!items.isEmpty()) {
+                menu.addSeparator();
+                for (const ExtensionMenuItem &item : items) {
+                    QAction *a = menu.addAction(item.title);
+                    extActions.insert(a, item);
+                }
+            }
+        }
+        QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+        if (chosen && extActions.contains(chosen)) {
+            if (m_extensionMenuClick) {
+                const ExtensionMenuItem item = extActions.value(chosen);
+                m_extensionMenuClick(item.extensionId, item.id, buildInfoJson());
+            }
+            return nullptr;
+        }
+        return chosen;
+    };
+
     // --- link ------------------------------------------------------------
     if (onLink) {
         const QUrl link = request->linkUrl();
@@ -57,7 +100,7 @@ void PageContextMenu::showAt(const QPoint &pos)
         QAction *copyLink = menu.addAction(get_text("ctx_copy_link"));
         menu.addSeparator();
 
-        QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+        QAction *chosen = execWithExtensions();
         if (!chosen)
             return;
         if (chosen == openHere) {
@@ -83,7 +126,7 @@ void PageContextMenu::showAt(const QPoint &pos)
         QAction *copyMediaUrl = menu.addAction(get_text("ctx_copy_media").arg(mediaKind));
         QAction *saveMedia = menu.addAction(get_text("ctx_save_media").arg(mediaKind));
         menu.addSeparator();
-        QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+        QAction *chosen = execWithExtensions();
         if (!chosen)
             return;
         if (chosen == openMedia) {
@@ -118,7 +161,7 @@ void PageContextMenu::showAt(const QPoint &pos)
         paste->setEnabled(m_view->page()->action(QWebEnginePage::Paste)->isEnabled());
         menu.addSeparator();
         QAction *selectAll = menu.addAction(get_text("ctx_select_all"));
-        QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+        QAction *chosen = execWithExtensions();
         if (!chosen)
             return;
         if (chosen == undo) m_view->page()->triggerAction(QWebEnginePage::Undo);
@@ -136,7 +179,7 @@ void PageContextMenu::showAt(const QPoint &pos)
         QAction *search = menu.addAction(get_text("ctx_search_web")
                                          .arg(request->selectedText().left(24)));
         menu.addSeparator();
-        QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+        QAction *chosen = execWithExtensions();
         if (!chosen)
             return;
         if (chosen == copy) {
@@ -176,7 +219,7 @@ void PageContextMenu::showAt(const QPoint &pos)
     QAction *devTools = menu.addAction(get_text("menu_devtools"));
     devTools->setShortcut(QKeySequence(Qt::Key_F12));
 
-    QAction *chosen = menu.exec(m_view->mapToGlobal(pos));
+    QAction *chosen = execWithExtensions();
     if (!chosen)
         return;
     if (chosen == back) m_view->back();

@@ -10,6 +10,10 @@ namespace {
 const char *kAccentKey = "browser/accentColor";
 const char *kDefaultAccent = "#2d7ff9";
 const char *kColorModeKey = "browser/colorMode";
+const char *kUiDensityKey = "browser/uiDensity";
+const char *kOmniboxStyleKey = "browser/omniboxStyle";
+const char *kTabShapeKey = "browser/tabShape";
+const char *kFontScaleKey = "browser/fontScale";
 }
 
 ThemeManager &ThemeManager::instance()
@@ -134,6 +138,79 @@ void ThemeManager::setAccentColor(const QColor &color)
     emit accentChanged(m_accent);
 }
 
+QString ThemeManager::uiDensity() const
+{
+    const QString v = QSettings().value(kUiDensityKey, "comfortable").toString().trimmed().toLower();
+    if (v == "compact" || v == "spacious")
+        return v;
+    return QStringLiteral("comfortable");
+}
+
+void ThemeManager::setUiDensity(const QString &density)
+{
+    const QString norm = density.trimmed().toLower();
+    const QString valid = (norm == "compact" || norm == "spacious") ? norm : QStringLiteral("comfortable");
+    if (valid == uiDensity())
+        return;
+    QSettings().setValue(kUiDensityKey, valid);
+    emit appearanceChanged();
+}
+
+QString ThemeManager::omniboxStyle() const
+{
+    const QString v = QSettings().value(kOmniboxStyleKey, "pill").toString().trimmed().toLower();
+    if (v == "rounded" || v == "square")
+        return v;
+    return QStringLiteral("pill");
+}
+
+void ThemeManager::setOmniboxStyle(const QString &style)
+{
+    const QString norm = style.trimmed().toLower();
+    const QString valid = (norm == "rounded" || norm == "square") ? norm : QStringLiteral("pill");
+    if (valid == omniboxStyle())
+        return;
+    QSettings().setValue(kOmniboxStyleKey, valid);
+    emit appearanceChanged();
+}
+
+QString ThemeManager::tabShape() const
+{
+    const QString v = QSettings().value(kTabShapeKey, "rounded").toString().trimmed().toLower();
+    if (v == "pill" || v == "sharp")
+        return v;
+    return QStringLiteral("rounded");
+}
+
+void ThemeManager::setTabShape(const QString &shape)
+{
+    const QString norm = shape.trimmed().toLower();
+    const QString valid = (norm == "pill" || norm == "sharp") ? norm : QStringLiteral("rounded");
+    if (valid == tabShape())
+        return;
+    QSettings().setValue(kTabShapeKey, valid);
+    emit appearanceChanged();
+}
+
+int ThemeManager::fontScale() const
+{
+    return qBound(90, QSettings().value(kFontScaleKey, 100).toInt(), 120);
+}
+
+void ThemeManager::setFontScale(int percent)
+{
+    const int clamped = qBound(90, percent, 120);
+    if (clamped == fontScale())
+        return;
+    QSettings().setValue(kFontScaleKey, clamped);
+    emit appearanceChanged();
+}
+
+void ThemeManager::notifyLayoutChanged()
+{
+    emit appearanceChanged();
+}
+
 QColor ThemeManager::readableTextOn(const QColor &bg)
 {
     // Standard perceived-luminance check; flips to dark text once the
@@ -208,7 +285,7 @@ QString ThemeManager::modernStyleSheet(const QColor &color) const
                   pTabHover = hex(pal.tabHover), pHover = hex(pal.hover),
                   pInput = hex(pal.input), pText = hex(pal.text), pDim = hex(pal.dim);
 
-    return QString(R"(
+    QString css = QString(R"(
         QMainWindow { background: %3; }
         QMenuBar { background: %4; color: %10; border: none; border-bottom: 1px solid %5;
                    padding: 2px; }
@@ -336,4 +413,41 @@ QString ThemeManager::modernStyleSheet(const QColor &color) const
        .arg(pText)                                   // 10
        .arg(pDim)                                    // 11
        .arg(pHover);                                 // 12
+
+    // Live UI customization overrides (density, omnibox shape, tab shape,
+    // font scale). Appended after the positional chain above so check-css.js's
+    // placeholder/arg count verification stays exact.
+    const QString density = uiDensity();
+    const QString omni = omniboxStyle();
+    const QString tShape = tabShape();
+    const int scale = fontScale();
+
+    const int omniRadius = (omni == "square") ? 4 : (omni == "rounded" ? 8 : 14);
+    const int tabRadius = (tShape == "sharp") ? 2 : (tShape == "pill" ? 14 : 8);
+    const int tabPadV = (density == "compact") ? 4 : (density == "spacious" ? 9 : 6);
+    const int tabPadH = (density == "compact") ? 9 : (density == "spacious" ? 15 : 12);
+    const int tbPad = (density == "compact") ? 2 : (density == "spacious" ? 6 : 4);
+    const int basePt = qMax(10, qRound(13.0 * scale / 100.0));
+    const int rowH = (density == "compact") ? 30 : (density == "spacious" ? 44 : 38);
+
+    css += QStringLiteral(
+        "QWidget { font-size: %1px; }"
+        "QToolBar { padding: %2px; }"
+        "QLineEdit#Omnibox { border-radius: %3px; padding: %4px 12px; }"
+        "QTabBar::tab { border-top-left-radius: %5px; border-top-right-radius: %5px; padding: %6px %7px; }"
+        "#SidebarTabs::item { min-height: %8px; border-radius: %5px; }"
+    ).arg(basePt)
+     .arg(tbPad)
+     .arg(omniRadius)
+     .arg(density == "compact" ? 4 : (density == "spacious" ? 8 : 6))
+     .arg(tabRadius)
+     .arg(tabPadV)
+     .arg(tabPadH)
+     .arg(rowH);
+
+    if (tShape == "pill") {
+        css += QStringLiteral("QTabBar::tab { border-radius: 14px; margin-top: 2px; margin-bottom: 2px; }");
+    }
+
+    return css;
 }

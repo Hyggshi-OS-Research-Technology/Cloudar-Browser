@@ -21,8 +21,12 @@
 #include "NewTabBridge.h"
 #include "PageContextMenu.h"
 #include "DevToolsWindow.h"
+#include "TabDragPreview.h"
 
 #include <QApplication>
+#include <QDesktopServices>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QMenuBar>
 #include <QStatusBar>
 #include <QSizeGrip>
@@ -164,9 +168,34 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
     m_bookmarkManager = new BookmarkManager(this);
     m_extensionManager = new ExtensionManager(m_profile, this);
     m_webExtensionManager = new WebExtensionManager(m_profile, this);
+    if (m_adBlockInterceptor)
+        m_webExtensionManager->setDnrEngine(m_adBlockInterceptor->dnrEngine());
 
     connect(m_profile, &QWebEngineProfile::downloadRequested, m_downloadManager,
             &DownloadManager::handleDownloadRequested);
+    connect(m_downloadManager, &DownloadManager::downloadCompleted, this,
+            [this](const QString &filename, const QString &path) {
+                if (!m_notifications)
+                    return;
+                m_notifications->notify(
+                    get_text("notification_download_done_title"),
+                    filename,
+                    get_text("page_downloads"),
+                    QIcon(QStringLiteral(":/icon.png")),
+                    [path]() {
+                        QDesktopServices::openUrl(
+                            QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+                    });
+            });
+    connect(m_downloadManager, &DownloadManager::downloadFailed, this,
+            [this](const QString &filename) {
+                if (!m_notifications)
+                    return;
+                m_notifications->notify(
+                    get_text("notification_download_failed_title"),
+                    filename,
+                    get_text("page_downloads"));
+            });
 
     // Native bridge exposed only to cloudar:// internal pages (see
     // BrowserTabWidget::wireView) so the New Tab page's tiles can open
@@ -262,6 +291,19 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
         menu->setPageSourceHandler([this](const QUrl &url) {
             openPageSource(url);
         });
+        menu->setExtensionMenuSupport(
+            [this](const QStringList &contexts) {
+                QList<PageContextMenu::ExtensionMenuItem> out;
+                if (!m_webExtensionManager)
+                    return out;
+                for (const auto &item : m_webExtensionManager->contextMenusForContexts(contexts))
+                    out.append({item.extensionId, item.id, item.title});
+                return out;
+            },
+            [this](const QString &extId, const QString &itemId, const QString &infoJson) {
+                if (m_webExtensionManager)
+                    m_webExtensionManager->triggerContextMenuClick(extId, itemId, infoJson);
+            });
         connect(menu, &PageContextMenu::openInNewTab, this, [this](const QUrl &url) {
             m_tabs->addNewTab(url, true);
         });
@@ -343,6 +385,11 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
             m_tabs->runJavaScriptInTab(tabId, code, std::move(callback));
             return true;
         });
+    m_webExtensionManager->setNotificationHandler(
+        [this](const QString &extName, const QString &title, const QString &message) {
+            if (m_notifications)
+                m_notifications->notify(title, message, extName);
+        });
 
     // Memory Saver: the real implementation behind the settings page's
     // Light/Medium/High/Ultra levels (see MemorySaver.h). It reacts to tab
@@ -398,7 +445,14 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
         m_notifications->setHost(this);
         m_notifications->setActivateHandler(
             [this](const QUrl &origin) { focusPageForNotification(origin); });
+        connect(m_notifications, &NotificationPresenter::historyChanged,
+                this, &MainWindow::updateNotificationBadge);
+        connect(m_notifications, &NotificationPresenter::doNotDisturbChanged,
+                this, &MainWindow::updateNotificationBadge);
     }
+
+    connect(m_tabs, &BrowserTabWidget::tabTearOffRequested, this, &MainWindow::tearOffTab);
+    connect(m_tabs, &BrowserTabWidget::tabMergeRequested, this, &MainWindow::mergeTabToWindow);
 
     buildTitleBar();
     buildToolbar();
@@ -408,8 +462,20 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
     applySettings();
     applyChromeStyle();
     applyTheme();
+    updateNotificationBadge();
     connect(&ThemeManager::instance(), &ThemeManager::accentChanged, this,
-            [this](const QColor &) { applyTheme(); });
+            [this](const QColor &) {
+                applyTheme();
+                if (m_notifications)
+                    m_notifications->restyle();
+            });
+    connect(&ThemeManager::instance(), &ThemeManager::appearanceChanged, this,
+            [this]() {
+                applyTheme();
+                applyChromeStyle();
+                if (m_notifications)
+                    m_notifications->restyle();
+            });
     // Language is the one setting that changes strings, not layout: every open
     // window retranslates itself the moment the change lands, so the settings
     // page cannot leave one of two windows in the old language.
@@ -423,6 +489,8 @@ MainWindow::MainWindow(bool isIncognito, QWidget *parent, bool mirrorWindow)
     connect(&ThemeManager::instance(), &ThemeManager::colorModeChanged, this,
             [this](bool dark) {
                 applyTheme();
+                if (m_notifications)
+                    m_notifications->restyle();
                 // Pages already open have to follow too, without a reload: a
                 // settings tab that stays dark inside a light window is the
                 // half-applied look this project treats as a bug. Same channel
@@ -617,8 +685,10 @@ void MainWindow::buildSidebar()
     m_browserSplitter->setStretchFactor(1, 1);
     connect(m_sidebar, &BrowserSidebar::expandedChanged, this, [this](bool exp) { setSidebarExpanded(exp, true); });
     // Reordering happens inside the sidebar (it owns the gesture); only the
-    // tear-off needs this window, because it has to build another one.
+    // tear-off/merge needs this window, because it has to build or update another one.
     connect(m_sidebar, &BrowserSidebar::tabTearOffRequested, this, &MainWindow::tearOffTab);
+    connect(m_sidebar, &BrowserSidebar::tabMergeRequested, this, &MainWindow::mergeTabToWindow);
+    TabDragRegistry::registerSurface(m_tabs, m_sidebar);
     connect(m_browserSplitter, &QSplitter::splitterMoved, this, [this](int position, int) {
         if (!m_sidebar->isVisible()) return;
         const bool shouldExpand = (position >= 120);
@@ -864,6 +934,12 @@ void MainWindow::applyTheme()
         m_classicPageIcon->setVisible(classic);
     if (m_classicGoButton)
         m_classicGoButton->setVisible(classic);
+    if (m_notificationButton)
+        m_notificationButton->setIcon(Theme::icon("bell", 16));
+    if (m_tabs) {
+        m_tabs->applyTabCloseGlyphs();
+        m_tabs->repositionNewTabButton();
+    }
 }
 
 void MainWindow::buildToolbar()
@@ -997,6 +1073,17 @@ void MainWindow::buildToolbar()
     // had neither, so the classic toolbar stays true to its reference and
     // leaves them out (they remain reachable from the View menu).
     if (!classic) {
+        m_notificationButton = new QToolButton(toolbar);
+        m_notificationButton->setObjectName(QStringLiteral("NotificationBellButton"));
+        m_notificationButton->setAutoRaise(true);
+        m_notificationButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_notificationButton->setIcon(Theme::icon(QStringLiteral("bell"), 16));
+        m_notificationButton->setIconSize(QSize(16, 16));
+        m_notificationButton->setToolTip(get_text("notification_center_title"));
+        connect(m_notificationButton, &QToolButton::clicked,
+                this, &MainWindow::showNotificationCenter);
+        toolbar->addWidget(m_notificationButton);
+
         // AI Sidebar toggle button (Ctrl+Shift+A)
         m_aiSidebarAction = toolbar->addAction("AI"); // AI label for sidebar toggle
         m_aiSidebarAction->setToolTip(tr("AI Assistant") + " (Ctrl+Shift+A)");
@@ -1121,6 +1208,7 @@ void MainWindow::clearMenuUi()
     m_themeClassicAction = nullptr;
     m_themeModernAction = nullptr;
     m_splitViewMenuAction = nullptr;
+    m_notificationsMenuAction = nullptr;
 }
 
 // The native chrome has no way to change its language in place without
@@ -1144,6 +1232,8 @@ void MainWindow::retranslateUi()
         m_aiSidebar->retranslateUi();
     if (m_addressBar && Theme::current() != Theme::ThemeStyle::Classic)
         m_addressBar->setPlaceholderText(get_text("omnibox_placeholder"));
+    if (m_notificationButton)
+        m_notificationButton->setToolTip(get_text("notification_center_title"));
     // The window title is derived from the *page* title, which QtWebEngine gives
     // us as the site chose to write it; only the " - Cloudar Browser" suffix is
     // ours to translate, so rebuild it from the current tab.
@@ -1275,6 +1365,9 @@ void MainWindow::buildModernMenu()
 
     auto *downloads = menu->addAction(tr("Downloads"));
     connect(downloads, &QAction::triggered, this, [this]() { m_downloadManager->showDialog(); });
+
+    m_notificationsMenuAction = menu->addAction(get_text("notification_center_title"));
+    connect(m_notificationsMenuAction, &QAction::triggered, this, &MainWindow::showNotificationCenter);
 
     auto *history = menu->addAction(tr("History"));
     connect(history, &QAction::triggered, this, &MainWindow::showHistoryDialog);
@@ -1770,6 +1863,26 @@ void MainWindow::navigateToAddressBarInput()
     if (text.isEmpty())
         return;
 
+    const QString cmd = text.toLower();
+    if (cmd == QLatin1String("/easter-egg off")
+        || cmd == QLatin1String("cloudar://easter-egg/off")) {
+        IdleEasterEgg::setPersistedDisabled(true);
+        if (m_idleEasterEgg)
+            m_idleEasterEgg->setActive(false);
+        if (statusBar())
+            statusBar()->showMessage(get_text("easter_egg_disabled_status"), 4000);
+        return;
+    }
+    if (cmd == QLatin1String("/easter-egg on")
+        || cmd == QLatin1String("cloudar://easter-egg/on")) {
+        IdleEasterEgg::setPersistedDisabled(false);
+        if (m_idleEasterEgg)
+            m_idleEasterEgg->setActive(true);
+        if (statusBar())
+            statusBar()->showMessage(get_text("easter_egg_enabled_status"), 4000);
+        return;
+    }
+
     // A path is answered by looking at the filesystem, not by guessing from the
     // text. The old heuristic asked "does it contain a dot?", which opened
     // /home/me/site/index.html by luck and turned /home/me/Documents,
@@ -1937,10 +2050,25 @@ void MainWindow::openInNewWindow(const QUrl &url)
     window->m_tabs->addNewTab(url, true);
 }
 
-void MainWindow::tearOffTab(int index)
+void MainWindow::tearOffTab(int index, const QPoint &globalPos)
 {
     if (!m_tabs || index < 0 || index >= m_tabs->count())
         return;
+
+    // Single-tab drag: move this window smoothly to the cursor instead of
+    // tearing down and reloading the page from scratch.
+    if (m_tabs->count() == 1 && !globalPos.isNull()) {
+        QPoint target = globalPos - QPoint(width() / 3, 24);
+        if (const QScreen *screen = QGuiApplication::screenAt(globalPos)) {
+            const QRect avail = screen->availableGeometry();
+            target.setX(qBound(avail.left(), target.x(), qMax(avail.left(), avail.right() - width())));
+            target.setY(qBound(avail.top(), target.y(), qMax(avail.top(), avail.bottom() - height())));
+        }
+        move(target);
+        raise();
+        activateWindow();
+        return;
+    }
 
     BrowserTabWidget::TabSnapshot snapshot;
     if (!m_tabs->snapshotTab(index, &snapshot) || snapshot.url.isEmpty())
@@ -1954,12 +2082,19 @@ void MainWindow::tearOffTab(int index)
     // moved wholesale.
     auto *window = new MainWindow(m_isIncognito, nullptr, true);
     window->setAttribute(Qt::WA_DeleteOnClose, true);
-    auto *view = window->m_tabs->addNewTab(snapshot.url, true);
-    // The strip label until the page reports its own title. Real pages overwrite
-    // this within a frame or two; a slept tab keeps the title it was showing.
-    if (view && !snapshot.title.isEmpty())
-        window->m_tabs->setTabText(window->m_tabs->indexOf(view), snapshot.title);
+    window->m_tabs->insertSnapshotTab(snapshot, 0, true);
+    if (!globalPos.isNull()) {
+        QPoint target = globalPos - QPoint(window->width() / 4, 24);
+        if (const QScreen *screen = QGuiApplication::screenAt(globalPos)) {
+            const QRect avail = screen->availableGeometry();
+            target.setX(qBound(avail.left(), target.x(), qMax(avail.left(), avail.right() - window->width())));
+            target.setY(qBound(avail.top(), target.y(), qMax(avail.top(), avail.bottom() - window->height())));
+        }
+        window->move(target);
+    }
     window->show();
+    window->raise();
+    window->activateWindow();
 
     if (m_tabs->count() > 1) {
         // The tab now lives in its own window; leaving a copy behind in this one
@@ -1969,8 +2104,118 @@ void MainWindow::tearOffTab(int index)
     } else {
         // Tearing off the last tab: the new window is now the only thing worth
         // keeping on screen, so this one closes rather than lingering empty.
-        close();
+        QMetaObject::invokeMethod(this, &QWidget::close, Qt::QueuedConnection);
     }
+}
+
+void MainWindow::mergeTabToWindow(int index, BrowserTabWidget *targetTabs, int insertIndex)
+{
+    if (!m_tabs || !targetTabs || targetTabs == m_tabs || index < 0 || index >= m_tabs->count())
+        return;
+
+    BrowserTabWidget::TabSnapshot snapshot;
+    if (!m_tabs->snapshotTab(index, &snapshot) || snapshot.url.isEmpty())
+        return;
+
+    targetTabs->insertSnapshotTab(snapshot, insertIndex, true);
+    if (QWidget *targetWin = targetTabs->window()) {
+        targetWin->raise();
+        targetWin->activateWindow();
+    }
+
+    if (m_tabs->count() > 1)
+        m_tabs->closeTabAt(index);
+    else
+        QMetaObject::invokeMethod(this, &QWidget::close, Qt::QueuedConnection);
+}
+
+void MainWindow::updateNotificationBadge()
+{
+    if (!m_notificationButton || !m_notifications)
+        return;
+    const int unread = m_notifications->unreadCount();
+    const bool dnd = m_notifications->isDoNotDisturb();
+    if (dnd)
+        m_notificationButton->setText(QStringLiteral("DND"));
+    else if (unread > 0)
+        m_notificationButton->setText(QString::number(qMin(unread, 99)));
+    else
+        m_notificationButton->setText(QString());
+
+    QString tip = get_text("notification_center_title");
+    if (dnd)
+        tip += QStringLiteral(" — ") + get_text("notification_dnd_active");
+    else if (unread > 0)
+        tip += QStringLiteral(" (%1)").arg(unread);
+    m_notificationButton->setToolTip(tip);
+}
+
+void MainWindow::showNotificationCenter()
+{
+    if (!m_notifications)
+        return;
+
+    QMenu menu(this);
+    QAction *dndAction = menu.addAction(get_text("notification_dnd_toggle"));
+    dndAction->setCheckable(true);
+    dndAction->setChecked(m_notifications->isDoNotDisturb());
+    connect(dndAction, &QAction::toggled, this, [this](bool on) {
+        if (m_notifications)
+            m_notifications->setDoNotDisturb(on);
+    });
+
+    menu.addSeparator();
+
+    const QList<NotificationEntry> entries = m_notifications->history();
+    if (entries.isEmpty()) {
+        QAction *empty = menu.addAction(get_text("notification_center_empty"));
+        empty->setEnabled(false);
+    } else {
+        const int shownCount = qMin(entries.size(), 10);
+        for (int i = 0; i < shownCount; ++i) {
+            const NotificationEntry &entry = entries[i];
+            const QString timeStr = entry.timestamp.toString(QStringLiteral("HH:mm"));
+            QString label = QStringLiteral("[%1] %2").arg(timeStr, entry.title);
+            if (!entry.source.isEmpty())
+                label += QStringLiteral(" — %1").arg(entry.source);
+            if (label.size() > 72)
+                label = label.left(69) + QStringLiteral("...");
+            QAction *item = menu.addAction(label);
+            if (!entry.read) {
+                QFont f = item->font();
+                f.setBold(true);
+                item->setFont(f);
+            }
+            connect(item, &QAction::triggered, this, [this, i]() {
+                if (m_notifications)
+                    m_notifications->triggerHistoryEntry(i);
+            });
+        }
+        menu.addSeparator();
+        QAction *markRead = menu.addAction(get_text("notification_mark_read"));
+        markRead->setEnabled(m_notifications->unreadCount() > 0);
+        connect(markRead, &QAction::triggered, m_notifications, &NotificationPresenter::markAllRead);
+
+        QAction *clearAll = menu.addAction(get_text("notification_clear_all"));
+        connect(clearAll, &QAction::triggered, m_notifications, &NotificationPresenter::clearHistory);
+    }
+
+    menu.addSeparator();
+    QAction *settingsAct = menu.addAction(get_text("notification_open_settings"));
+    connect(settingsAct, &QAction::triggered, this, [this]() {
+        if (!m_tabs)
+            return;
+        if (m_tabs->focusOrOpenTab(QStringLiteral("cloudar://settings"),
+                                   QUrl(QStringLiteral("cloudar://settings/notifications")))) {
+            if (auto *v = m_tabs->currentView(); v && v->page())
+                v->page()->runJavaScript(QStringLiteral("if(window.showSection)window.showSection('notifications');"));
+        }
+    });
+
+    if (m_notificationButton && m_notificationButton->isVisible())
+        menu.exec(m_notificationButton->mapToGlobal(QPoint(0, m_notificationButton->height())));
+    else
+        menu.exec(QCursor::pos());
 }
 
 void MainWindow::openLocalFile()
@@ -2251,6 +2496,8 @@ void MainWindow::buildClassicMenu()
     toolsMenu->addSeparator();
     auto *extensions = toolsMenu->addAction(tr("Extensions"));
     connect(extensions, &QAction::triggered, this, &MainWindow::showExtensionsDialog);
+    auto *notifCenter = toolsMenu->addAction(get_text("notification_center_title"));
+    connect(notifCenter, &QAction::triggered, this, &MainWindow::showNotificationCenter);
     auto *settings = toolsMenu->addAction(tr("Settings"));
     connect(settings, &QAction::triggered, this, &MainWindow::openSettingsPage);
     auto *flags = toolsMenu->addAction(tr("Experiments"));

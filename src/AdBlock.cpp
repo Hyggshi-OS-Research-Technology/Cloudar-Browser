@@ -48,10 +48,63 @@ bool AdBlockInterceptor::shouldBlock(const QUrl &url) const {
     return false;
 }
 
+namespace {
+QString resourceTypeName(QWebEngineUrlRequestInfo::ResourceType type)
+{
+    switch (type) {
+    case QWebEngineUrlRequestInfo::ResourceTypeMainFrame: return QStringLiteral("main_frame");
+    case QWebEngineUrlRequestInfo::ResourceTypeSubFrame: return QStringLiteral("sub_frame");
+    case QWebEngineUrlRequestInfo::ResourceTypeStylesheet: return QStringLiteral("stylesheet");
+    case QWebEngineUrlRequestInfo::ResourceTypeScript: return QStringLiteral("script");
+    case QWebEngineUrlRequestInfo::ResourceTypeImage: return QStringLiteral("image");
+    case QWebEngineUrlRequestInfo::ResourceTypeFontResource: return QStringLiteral("font");
+    case QWebEngineUrlRequestInfo::ResourceTypeSubResource: return QStringLiteral("other");
+    case QWebEngineUrlRequestInfo::ResourceTypeObject: return QStringLiteral("object");
+    case QWebEngineUrlRequestInfo::ResourceTypeMedia: return QStringLiteral("media");
+    case QWebEngineUrlRequestInfo::ResourceTypeXhr: return QStringLiteral("xmlhttprequest");
+    case QWebEngineUrlRequestInfo::ResourceTypePing: return QStringLiteral("ping");
+    case QWebEngineUrlRequestInfo::ResourceTypeWebSocket: return QStringLiteral("websocket");
+    default: return QStringLiteral("other");
+    }
+}
+}
+
 void AdBlockInterceptor::interceptRequest(QWebEngineUrlRequestInfo &info) {
+    const QUrl url = info.requestUrl();
+    const DnrEngine::EvalResult dnr = m_dnrEngine.evaluate(
+        url, info.initiator(), resourceTypeName(info.resourceType()));
+
+    if (dnr.matched) {
+        if (dnr.actionType == QLatin1String("allow")) {
+            return;
+        }
+        if (dnr.actionType == QLatin1String("block")) {
+            info.block(true);
+            int count = 0;
+            {
+                QMutexLocker locker(&m_mutex);
+                m_blockedCount++;
+                count = m_blockedCount;
+            }
+            emit blockedCountChanged(count);
+            return;
+        }
+        if (dnr.actionType == QLatin1String("redirect") && !dnr.redirectUrl.isEmpty()) {
+            info.redirect(QUrl(dnr.redirectUrl));
+            return;
+        }
+        if (dnr.actionType == QLatin1String("modifyHeaders")) {
+            for (const DnrHeaderOp &op : dnr.requestHeaders) {
+                if (op.operation == QLatin1String("set"))
+                    info.setHttpHeader(op.header.toUtf8(), op.value.toUtf8());
+                else if (op.operation == QLatin1String("remove"))
+                    info.setHttpHeader(op.header.toUtf8(), QByteArray());
+            }
+        }
+    }
+
     if (!m_enabled) return;
 
-    QUrl url = info.requestUrl();
     if (shouldBlock(url)) {
         info.block(true);
 

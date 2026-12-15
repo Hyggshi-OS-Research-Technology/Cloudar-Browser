@@ -86,6 +86,20 @@ WebExtensionManifest WebExtensionManifest::parse(const QString &extensionDir)
     else if (icon.isObject() && !icon.toObject().isEmpty())
         m.actionDefaultIcon = icon.toObject().begin().value().toString();
 
+    const QJsonObject dnr = root.value("declarative_net_request").toObject();
+    const QJsonArray ruleResources = dnr.value("rule_resources").toArray();
+    for (const QJsonValue &v : ruleResources) {
+        if (!v.isObject())
+            continue;
+        const QJsonObject obj = v.toObject();
+        DeclarativeRuleResource res;
+        res.id = obj.value("id").toString();
+        res.enabled = obj.value("enabled").toBool(true);
+        res.path = obj.value("path").toString();
+        if (!res.id.isEmpty() && !res.path.isEmpty())
+            m.ruleResources.append(res);
+    }
+
     m.valid = true;
     return m;
 }

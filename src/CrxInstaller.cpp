@@ -11,11 +11,234 @@
 #include <QRegularExpression>
 
 #include <zlib.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
+
+#include <memory>
 
 namespace {
 constexpr quint32 LocalHeader = 0x04034b50;
 constexpr quint32 CentralHeader = 0x02014b50;
 constexpr quint32 EndOfCentralDirectory = 0x06054b50;
+constexpr qsizetype CrxIdLength = 16;
+
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY *p) const { EVP_PKEY_free(p); }
+};
+struct EvpMdCtxDeleter {
+    void operator()(EVP_MD_CTX *c) const { EVP_MD_CTX_free(c); }
+};
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
+
+struct AsymmetricKeyProof {
+    QByteArray publicKey;
+    QByteArray signature;
+};
+
+struct CrxFileHeaderData {
+    QVector<AsymmetricKeyProof> rsaProofs;
+    QVector<AsymmetricKeyProof> ecdsaProofs;
+    QByteArray signedHeaderData;
+    bool hasSignedHeaderData = false;
+};
+
+bool readVarint(const QByteArray &buf, qsizetype &pos, quint64 *out)
+{
+    quint64 result = 0;
+    int shift = 0;
+    while (pos < buf.size() && shift < 64) {
+        const quint8 byte = static_cast<quint8>(buf.at(pos++));
+        result |= quint64(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) {
+            *out = result;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+bool readFieldHeader(const QByteArray &buf, qsizetype &pos, quint32 *fieldNumber, quint8 *wireType)
+{
+    quint64 tag = 0;
+    if (!readVarint(buf, pos, &tag) || (tag >> 3) == 0)
+        return false;
+    *fieldNumber = quint32(tag >> 3);
+    *wireType = quint8(tag & 0x07);
+    return true;
+}
+
+bool readLengthDelimited(const QByteArray &buf, qsizetype &pos, QByteArray *out)
+{
+    quint64 len = 0;
+    if (!readVarint(buf, pos, &len) || len > quint64(buf.size() - pos))
+        return false;
+    *out = buf.mid(pos, qsizetype(len));
+    pos += qsizetype(len);
+    return true;
+}
+
+bool skipProtobufField(const QByteArray &buf, qsizetype &pos, quint8 wireType)
+{
+    quint64 v = 0;
+    switch (wireType) {
+    case 0:
+        return readVarint(buf, pos, &v);
+    case 1:
+        if (buf.size() - pos < 8) return false;
+        pos += 8;
+        return true;
+    case 2:
+        if (!readVarint(buf, pos, &v) || v > quint64(buf.size() - pos)) return false;
+        pos += qsizetype(v);
+        return true;
+    case 5:
+        if (buf.size() - pos < 4) return false;
+        pos += 4;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool parseAsymmetricKeyProof(const QByteArray &buf, AsymmetricKeyProof *proof)
+{
+    qsizetype pos = 0;
+    while (pos < buf.size()) {
+        quint32 field = 0;
+        quint8 wire = 0;
+        if (!readFieldHeader(buf, pos, &field, &wire))
+            return false;
+        if (field == 1 && wire == 2) {
+            if (!readLengthDelimited(buf, pos, &proof->publicKey)) return false;
+        } else if (field == 2 && wire == 2) {
+            if (!readLengthDelimited(buf, pos, &proof->signature)) return false;
+        } else if (!skipProtobufField(buf, pos, wire)) {
+            return false;
+        }
+    }
+    return !proof->publicKey.isEmpty() && !proof->signature.isEmpty();
+}
+
+bool parseSignedDataCrxId(const QByteArray &buf, QByteArray *crxId)
+{
+    qsizetype pos = 0;
+    while (pos < buf.size()) {
+        quint32 field = 0;
+        quint8 wire = 0;
+        if (!readFieldHeader(buf, pos, &field, &wire))
+            return false;
+        if (field == 1 && wire == 2) {
+            if (!readLengthDelimited(buf, pos, crxId)) return false;
+        } else if (!skipProtobufField(buf, pos, wire)) {
+            return false;
+        }
+    }
+    return crxId->size() == CrxIdLength;
+}
+
+bool parseCrxFileHeader(const QByteArray &buf, CrxFileHeaderData *header)
+{
+    qsizetype pos = 0;
+    while (pos < buf.size()) {
+        quint32 field = 0;
+        quint8 wire = 0;
+        if (!readFieldHeader(buf, pos, &field, &wire))
+            return false;
+        if ((field == 2 || field == 3) && wire == 2) {
+            QByteArray proofBytes;
+            AsymmetricKeyProof proof;
+            if (!readLengthDelimited(buf, pos, &proofBytes) || !parseAsymmetricKeyProof(proofBytes, &proof))
+                return false;
+            if (field == 2)
+                header->rsaProofs.append(proof);
+            else
+                header->ecdsaProofs.append(proof);
+        } else if (field == 10000 && wire == 2) {
+            if (!readLengthDelimited(buf, pos, &header->signedHeaderData))
+                return false;
+            header->hasSignedHeaderData = true;
+        } else if (!skipProtobufField(buf, pos, wire)) {
+            return false;
+        }
+    }
+    return header->hasSignedHeaderData && (!header->rsaProofs.isEmpty() || !header->ecdsaProofs.isEmpty());
+}
+
+QByteArray sha256Prefix16(const QByteArray &data)
+{
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char *>(data.constData()), size_t(data.size()), digest);
+    return QByteArray(reinterpret_cast<const char *>(digest), CrxIdLength);
+}
+
+QString formatExtensionId(const QByteArray &crxId)
+{
+    QString id;
+    id.reserve(CrxIdLength * 2);
+    for (int i = 0; i < crxId.size(); ++i) {
+        const quint8 b = static_cast<quint8>(crxId.at(i));
+        id.append(QChar('a' + ((b >> 4) & 0x0f)));
+        id.append(QChar('a' + (b & 0x0f)));
+    }
+    return id;
+}
+
+bool verifyCrx3Proof(const AsymmetricKeyProof &proof, int expectedKeyType,
+                     const QByteArray &signedHeaderData, const QByteArray &zipPayload,
+                     QString *error)
+{
+    const unsigned char *keyPtr = reinterpret_cast<const unsigned char *>(proof.publicKey.constData());
+    const unsigned char *keyEnd = keyPtr + proof.publicKey.size();
+    EvpPkeyPtr pkey(d2i_PUBKEY(nullptr, &keyPtr, proof.publicKey.size()));
+    if (!pkey || keyPtr != keyEnd) {
+        *error = "CRX3 contains a malformed public key.";
+        return false;
+    }
+    if (EVP_PKEY_base_id(pkey.get()) != expectedKeyType) {
+        *error = "CRX3 public key type does not match signature proof type.";
+        return false;
+    }
+    if (expectedKeyType == EVP_PKEY_RSA && EVP_PKEY_bits(pkey.get()) < 2048) {
+        *error = "CRX3 RSA key is weaker than 2048 bits.";
+        return false;
+    }
+
+    EvpMdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx || EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) != 1) {
+        *error = "Failed to initialize CRX3 signature verifier.";
+        return false;
+    }
+
+    static constexpr char kCrx3SignedDataPrefix[] = "CRX3 SignedData\0";
+    const quint32 signedHeaderLen = quint32(signedHeaderData.size());
+    const uchar lenLe[4] = {
+        uchar(signedHeaderLen & 0xff),
+        uchar((signedHeaderLen >> 8) & 0xff),
+        uchar((signedHeaderLen >> 16) & 0xff),
+        uchar((signedHeaderLen >> 24) & 0xff),
+    };
+
+    if (EVP_DigestVerifyUpdate(ctx.get(), kCrx3SignedDataPrefix, sizeof(kCrx3SignedDataPrefix) - 1) != 1
+        || EVP_DigestVerifyUpdate(ctx.get(), lenLe, 4) != 1
+        || EVP_DigestVerifyUpdate(ctx.get(), signedHeaderData.constData(), size_t(signedHeaderData.size())) != 1
+        || EVP_DigestVerifyUpdate(ctx.get(), zipPayload.constData(), size_t(zipPayload.size())) != 1) {
+        *error = "Failed to hash CRX3 signed payload.";
+        return false;
+    }
+
+    const int ok = EVP_DigestVerifyFinal(
+        ctx.get(),
+        reinterpret_cast<const unsigned char *>(proof.signature.constData()),
+        size_t(proof.signature.size()));
+    if (ok != 1) {
+        *error = "CRX3 cryptographic signature verification failed.";
+        return false;
+    }
+    return true;
+}
 
 bool readU16(const QByteArray &data, qsizetype offset, quint16 *value)
 {
@@ -105,19 +328,81 @@ void CrxInstaller::installFile(const QString &filePath)
     installPackage(file.readAll(), QFileInfo(file).fileName());
 }
 
-bool CrxInstaller::crx3Payload(const QByteArray &package, QByteArray *zip, QString *error)
+CrxInstaller::Crx3VerificationResult CrxInstaller::verifyAndExtractCrx3(const QByteArray &package, QByteArray *zip)
 {
-    if (package.size() >= 4 && package.left(4) == "PK\x03\x04") { *zip = package; return true; }
-    if (package.size() < 12 || package.left(4) != "Cr24") { *error = "Not a ZIP package or CRX file."; return false; }
+    Crx3VerificationResult result;
+    if (package.size() >= 4 && package.left(4) == "PK\x03\x04") {
+        *zip = package;
+        result.valid = true;
+        result.isCrx3 = false;
+        return result;
+    }
+    if (package.size() < 12 || package.left(4) != "Cr24") {
+        result.error = "Not a ZIP package or CRX file.";
+        return result;
+    }
+
     quint32 version = 0, headerSize = 0;
-    if (!readU32(package, 4, &version) || !readU32(package, 8, &headerSize)) { *error = "Malformed CRX header."; return false; }
-    if (version != 3) { *error = QString("Unsupported CRX version %1 (only CRX3 is accepted).").arg(version); return false; }
+    if (!readU32(package, 4, &version) || !readU32(package, 8, &headerSize)) {
+        result.error = "Malformed CRX header.";
+        return result;
+    }
+    if (version != 3) {
+        result.error = QString("Unsupported CRX version %1 (only CRX3 is accepted).").arg(version);
+        return result;
+    }
+
     const qint64 offset = 12LL + headerSize;
     if (headerSize == 0 || offset > package.size() || package.mid(offset, 4) != "PK\x03\x04") {
-        *error = "Malformed CRX3 header or missing ZIP payload."; return false;
+        result.error = "Malformed CRX3 header or missing ZIP payload.";
+        return result;
     }
-    *zip = package.mid(offset);
-    return true;
+
+    const QByteArray rawHeader = package.mid(12, qsizetype(headerSize));
+    const QByteArray payload = package.mid(qsizetype(offset));
+
+    CrxFileHeaderData header;
+    if (!parseCrxFileHeader(rawHeader, &header)) {
+        result.error = "Invalid CRX3 protobuf header or missing signature proofs.";
+        return result;
+    }
+
+    QByteArray crxId;
+    if (!parseSignedDataCrxId(header.signedHeaderData, &crxId)) {
+        result.error = "CRX3 signed_header_data is missing a valid 16-byte crx_id.";
+        return result;
+    }
+
+    bool matchedCrxId = false;
+    QStringList algorithms;
+    for (const AsymmetricKeyProof &proof : header.rsaProofs) {
+        if (!verifyCrx3Proof(proof, EVP_PKEY_RSA, header.signedHeaderData, payload, &result.error))
+            return result;
+        if (sha256Prefix16(proof.publicKey) == crxId)
+            matchedCrxId = true;
+        if (!algorithms.contains("RSA-SHA256"))
+            algorithms.append("RSA-SHA256");
+    }
+    for (const AsymmetricKeyProof &proof : header.ecdsaProofs) {
+        if (!verifyCrx3Proof(proof, EVP_PKEY_EC, header.signedHeaderData, payload, &result.error))
+            return result;
+        if (sha256Prefix16(proof.publicKey) == crxId)
+            matchedCrxId = true;
+        if (!algorithms.contains("ECDSA-SHA256"))
+            algorithms.append("ECDSA-SHA256");
+    }
+
+    if (!matchedCrxId) {
+        result.error = "CRX3 public key does not match the declared crx_id.";
+        return result;
+    }
+
+    *zip = payload;
+    result.valid = true;
+    result.isCrx3 = true;
+    result.extensionId = formatExtensionId(crxId);
+    result.algorithm = algorithms.join(" + ");
+    return result;
 }
 
 QString CrxInstaller::extensionDirectoryName(const QString &name)
@@ -131,9 +416,14 @@ QString CrxInstaller::extensionDirectoryName(const QString &name)
 void CrxInstaller::installPackage(const QByteArray &package, const QString &sourceLabel)
 {
     QByteArray zip;
-    QString error;
-    if (!crx3Payload(package, &zip, &error)) { emit failed(error); return; }
+    const Crx3VerificationResult verified = verifyAndExtractCrx3(package, &zip);
+    if (!verified.valid) { emit failed(verified.error); return; }
+    if (verified.isCrx3) {
+        emit statusChanged(QString("Verified CRX3 signature (%1, ID: %2)…")
+                               .arg(verified.algorithm, verified.extensionId));
+    }
 
+    QString error;
     const QString staging = QDir(m_extensionsRoot).filePath(".install-" + QUuid::createUuid().toString(QUuid::WithoutBraces));
     QDir().mkpath(staging);
     emit statusChanged("Extracting " + sourceLabel + "…");
@@ -146,7 +436,11 @@ void CrxInstaller::installPackage(const QByteArray &package, const QString &sour
     for (int n = 2; QFileInfo::exists(target); ++n)
         target = QDir(m_extensionsRoot).filePath(leaf + "-" + QString::number(n));
     if (!QDir().rename(staging, target)) { QDir(staging).removeRecursively(); emit failed("Could not move extracted extension into its install folder."); return; }
-    emit statusChanged("Installed " + manifest.name + ".");
+    if (verified.isCrx3) {
+        emit statusChanged(QString("Installed %1 (verified CRX3: %2).").arg(manifest.name, verified.extensionId));
+    } else {
+        emit statusChanged("Installed " + manifest.name + ".");
+    }
     emit installed(target);
 }
 

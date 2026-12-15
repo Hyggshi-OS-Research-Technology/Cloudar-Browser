@@ -20,6 +20,12 @@ struct ContentScriptEntry {
 // unknown fields are ignored rather than rejected, so real-world extensions
 // that use unsupported features (webRequest, devtools, side panels, ...)
 // still *load*, they just won't get those particular capabilities.
+struct DeclarativeRuleResource {
+    QString id;
+    bool enabled = true;
+    QString path;
+};
+
 struct WebExtensionManifest {
     bool valid = false;
     QString error; // human-readable reason when valid == false
@@ -37,6 +43,8 @@ struct WebExtensionManifest {
 
     QString actionDefaultTitle;
     QString actionDefaultIcon; // single relative path (icon-size maps are simplified away)
+
+    QVector<DeclarativeRuleResource> ruleResources;
 
     // Reads and parses <extensionDir>/manifest.json. Returns a manifest with
     // valid == false and error set if the file is missing, isn't valid JSON,

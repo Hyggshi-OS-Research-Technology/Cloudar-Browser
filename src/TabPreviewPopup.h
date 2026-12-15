@@ -29,7 +29,10 @@ protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
+    void applyColors();
+
     QFrame *m_card;
+    QFrame *m_divider = nullptr;
     QGraphicsOpacityEffect *m_opacityEffect;
     QPropertyAnimation *m_fadeAnimation;
     QLabel *m_titleLabel;

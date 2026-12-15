@@ -52,6 +52,19 @@ public:
         m_pageSourceHandler = std::move(handler);
     }
 
+    struct ExtensionMenuItem {
+        QString extensionId;
+        QString id;
+        QString title;
+    };
+    void setExtensionMenuSupport(
+        std::function<QList<ExtensionMenuItem>(const QStringList &activeContexts)> provider,
+        std::function<void(const QString &extId, const QString &itemId, const QString &infoJson)> onClick)
+    {
+        m_extensionMenuProvider = std::move(provider);
+        m_extensionMenuClick = std::move(onClick);
+    }
+
 signals:
     // Handled by MainWindow, which owns tab creation and the search box, so this
     // class stays a menu and nothing else.
@@ -66,4 +79,6 @@ private:
     QWebEngineView *m_view = nullptr;
     std::function<QAction *()> m_bookmarkActionProvider;
     std::function<void(const QUrl &)> m_pageSourceHandler;
+    std::function<QList<ExtensionMenuItem>(const QStringList &)> m_extensionMenuProvider;
+    std::function<void(const QString &, const QString &, const QString &)> m_extensionMenuClick;
 };

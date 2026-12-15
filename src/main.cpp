@@ -12,6 +12,7 @@
 #include "ClassicTheme.h"
 #include "Language.h"
 #include "WebShortcutStore.h"
+#include "IdleEasterEgg.h"
 
 int main(int argc, char *argv[])
 {
@@ -59,6 +60,7 @@ int main(int argc, char *argv[])
                   "      --classic           Force the classic (Chrome 2009) interface.\n"
                   "      --modern            Force the modern dark interface.\n"
                   "      --perf-tier <tier>  auto | legacy | low | balanced | high.\n"
+                  "      --no-easter-egg     Disable the idle Easter_Egg popup for this launch.\n"
                   "      --app <url>         Open the page in a web-shortcut window.\n"
                   "\n"
                   "Either interface switch applies to this launch only; the saved\n"
@@ -140,7 +142,15 @@ int main(int argc, char *argv[])
         "tier", "auto");
     parser.addOption(perfOption);
 
+    QCommandLineOption noEasterEggOption(
+        {"no-easter-egg", "disable-easter-egg"},
+        "Disable the idle Easter_Egg popup for this launch.");
+    parser.addOption(noEasterEggOption);
+
     parser.process(app);
+
+    if (parser.isSet(noEasterEggOption))
+        IdleEasterEgg::setDisabledForRun(true);
 
     // Command-line switches are transient: they must not rewrite the saved
     // preference, or the next launch from the desktop icon would ignore the

@@ -11,6 +11,7 @@ class QWebEngineProfile;
 class QWebEnginePage;
 class QWebChannel;
 class ChromeExtensionAPI;
+class DnrEngine;
 
 // One loaded, manifest.json-based extension. Distinct from
 // ExtensionManager's simple Greasemonkey-style userscripts — this is a real
@@ -93,6 +94,19 @@ public:
     void setTabUrlLookup(std::function<QString(int tabId)> fn);
     void setScriptRunner(std::function<bool(int tabId, const QString &code,
                                              std::function<void(const QString &resultJson)> callback)> fn);
+    void setNotificationHandler(std::function<void(const QString &extName,
+                                                   const QString &title,
+                                                   const QString &message)> handler);
+    void setDnrEngine(DnrEngine *engine);
+
+    struct ExtensionMenuItem {
+        QString extensionId;
+        QString id;
+        QString title;
+    };
+    QList<ExtensionMenuItem> contextMenusForContexts(const QStringList &activeContexts) const;
+    void triggerContextMenuClick(const QString &extensionId, const QString &menuItemId,
+                                 const QString &infoJson);
 
 signals:
     void extensionsChanged(); // discovery, enable/disable, or reload happened
@@ -101,8 +115,10 @@ private:
     QWebEngineProfile *m_profile;
     QWebChannel *m_apiChannel;
     ChromeExtensionAPI *m_bridge;
+    DnrEngine *m_dnrEngine = nullptr;
     QVector<LoadedWebExtension> m_extensions;
     QString m_shimSource; // cached qwebchannel.js + chrome-api-shim.js text
+    std::function<void(const QString &, const QString &, const QString &)> m_notificationHandler;
 
     void unloadAll();
     void loadOne(const QString &dirPath);

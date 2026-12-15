@@ -27,6 +27,11 @@ public:
     ~IdleEasterEgg() override;
 
     void cleanup();
+    void setActive(bool active);
+
+    static void setDisabledForRun(bool disabled);
+    static void setPersistedDisabled(bool disabled);
+    static bool isDisabled();
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;

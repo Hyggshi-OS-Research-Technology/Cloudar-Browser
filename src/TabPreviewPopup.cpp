@@ -1,6 +1,7 @@
 #include "TabPreviewPopup.h"
 #include "Language.h"
 #include "ClassicTheme.h"
+#include "ThemeManager.h"
 
 #include <QLabel>
 #include <QVBoxLayout>
@@ -72,14 +73,9 @@ TabPreviewPopup::TabPreviewPopup(QWidget *parent) : QWidget(parent)
     );
     layout->addWidget(m_thumbnailLabel);
 
-    auto *divider = new QFrame(m_card);
-    divider->setFrameShape(QFrame::HLine);
-    divider->setStyleSheet(
-        // A white 8% hairline is invisible on a light surface: it assumes the
-        // dark card. The border colour works in both.
-        QStringLiteral("background: %1; max-height: 1px; min-height: 1px; border: none;")
-            .arg(colors.border.name()));
-    layout->addWidget(divider);
+    m_divider = new QFrame(m_card);
+    m_divider->setFrameShape(QFrame::HLine);
+    layout->addWidget(m_divider);
 
     auto *footerLayout = new QHBoxLayout;
     footerLayout->setContentsMargins(0, 2, 0, 0);
@@ -90,11 +86,37 @@ TabPreviewPopup::TabPreviewPopup(QWidget *parent) : QWidget(parent)
     footerLayout->addWidget(m_stateIcon);
 
     m_stateLabel = new QLabel(m_card);
-    m_stateLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
-                                    .arg(colors.dim.name()));
     footerLayout->addWidget(m_stateLabel);
     footerLayout->addStretch();
     layout->addLayout(footerLayout);
+
+    applyColors();
+    connect(&ThemeManager::instance(), &ThemeManager::colorModeChanged, this, [this](bool) {
+        applyColors();
+    });
+}
+
+void TabPreviewPopup::applyColors()
+{
+    const Theme::PopupColors colors = Theme::popupColors();
+    m_titleLabel->setStyleSheet(
+        QStringLiteral("color: %1; font-size: 13px; font-weight: 700; background: transparent;")
+            .arg(colors.text.name()));
+    m_domainLabel->setStyleSheet(
+        QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
+            .arg(colors.dim.name()));
+    m_thumbnailLabel->setStyleSheet(
+        QStringLiteral("background-color: %1; border-radius: 4px; border: 1px solid %2;")
+            .arg(colors.placeholder.name(), colors.border.name()));
+    if (m_divider) {
+        m_divider->setStyleSheet(
+            QStringLiteral("background: %1; max-height: 1px; min-height: 1px; border: none;")
+                .arg(colors.border.name()));
+    }
+    m_stateLabel->setStyleSheet(
+        QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
+            .arg(colors.dim.name()));
+    update();
 }
 
 void TabPreviewPopup::paintEvent(QPaintEvent *)

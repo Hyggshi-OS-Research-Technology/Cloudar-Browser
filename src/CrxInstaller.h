@@ -6,14 +6,20 @@
 
 class QNetworkReply;
 
-// Downloads a CRX/ZIP package and installs its ZIP payload as an unpacked
-// extension. CRX3's protobuf header is deliberately treated as opaque: this
-// runtime has no Chrome Web Store trust root, so it validates the container
-// structure but cannot make Chrome's publisher-signature guarantee.
+// Downloads a CRX/ZIP package, verifies CRX3 cryptographic signatures and
+// crx_id integrity, and installs its ZIP payload as an unpacked extension.
 class CrxInstaller : public QObject
 {
     Q_OBJECT
 public:
+    struct Crx3VerificationResult {
+        bool valid = false;
+        bool isCrx3 = false;
+        QString extensionId;
+        QString algorithm;
+        QString error;
+    };
+
     static constexpr qint64 MaxPackageBytes = 100LL * 1024 * 1024;
     static constexpr qint64 MaxUnpackedBytes = 200LL * 1024 * 1024;
 
@@ -21,6 +27,12 @@ public:
 
     void downloadAndInstall(const QUrl &url);
     void installFile(const QString &filePath);
+
+    /// Validates a raw ZIP or CRX3 package. For CRX3, parses CrxFileHeader,
+    /// verifies all RSA/ECDSA-SHA256 proofs over the signed header data + ZIP
+    /// payload, and checks that at least one proof's public key hashes to
+    /// SignedData.crx_id.
+    static Crx3VerificationResult verifyAndExtractCrx3(const QByteArray &package, QByteArray *zip);
 
 signals:
     void progress(qint64 received, qint64 total);
@@ -35,6 +47,5 @@ private:
 
     void installPackage(const QByteArray &package, const QString &sourceLabel);
     bool extractZip(const QByteArray &zip, const QString &destination, QString *error) const;
-    static bool crx3Payload(const QByteArray &package, QByteArray *zip, QString *error);
     static QString extensionDirectoryName(const QString &name);
 };

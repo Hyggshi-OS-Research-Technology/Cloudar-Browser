@@ -56,18 +56,24 @@ one binary. That is the entire reason for the proposed branch split:
 ## 4. Extension support is partial
 
 `chrome-api-shim.js` + `WebExtensionManager` implement a subset of
-`chrome.runtime`, `chrome.tabs`, `chrome.storage`, `chrome.scripting` and
+`chrome.runtime`, `chrome.tabs`, `chrome.storage`, `chrome.scripting`,
+`chrome.declarativeNetRequest`, `chrome.cookies`, `chrome.contextMenus`,
+`chrome.webNavigation`, `chrome.alarms`, `chrome.notifications` and
 `chrome.action`. Known gaps:
 
 - No `chrome.webRequest` blocking on arbitrary URLs (only the built-in AdBlock
-  interceptor sees requests).
-- No `chrome.declarativeNetRequest`.
+  interceptor and `declarativeNetRequest` see requests).
+- `chrome.declarativeNetRequest` supports static `rule_resources` and
+  `updateDynamicRules`/`getDynamicRules` (`block`, `allow`, `redirect`,
+  `modifyHeaders`), without regex substitution or session rules.
 - No service-worker extension background contexts: MV3 background scripts are
-  emulated in a page context.
-- `chrome.alarms`, `chrome.i18n`, `chrome.contextMenus` and
-  `chrome.notifications` are no-ops.
-- `.crx` install checks the ZIP structure but **not** the CRX signature.
-  Installing a CRX from an untrusted source is equivalent to running its code.
+  emulated in a page context (`runtime.sendMessage` + `sendResponse`, `getURL`,
+  and `onInstalled` are supported).
+- `chrome.i18n` is not implemented yet.
+- `.crx` install verifies CRX3 protobuf headers (`CrxFileHeader`), RSA/ECDSA-SHA256
+  signatures over `SignedData` + ZIP payload, and `crx_id` key binding, rejecting
+  tampered or unsigned `.crx` files (raw `.zip` packages remain allowed for local
+  sideloading; no Chrome Web Store root trust store is enforced).
 
 There is no automated extension test suite. Treat "works with extension X" as
 unverified until someone tests it on this build.

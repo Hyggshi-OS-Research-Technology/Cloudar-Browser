@@ -4,9 +4,12 @@
 #include <QString>
 #include <QStringList>
 #include <QHash>
+#include <QNetworkCookie>
 #include <functional>
 
 class QTimer;
+class QWebEngineCookieStore;
+class DnrEngine;
 
 // The complete C++ half of the chrome.* API surface: permissions, storage,
 // messaging, tabs, scripting, alarms, and the extension action (toolbar
@@ -63,6 +66,19 @@ public:
     void setTabUrlLookup(std::function<QString(int tabId)> fn);
     void setScriptRunner(std::function<bool(int tabId, const QString &code,
                                              std::function<void(const QString &resultJson)> callback)> fn);
+    void setDnrEngine(DnrEngine *engine);
+    void setCookieStore(QWebEngineCookieStore *store);
+
+    struct ContextMenuEntry {
+        QString extensionId;
+        QString id;
+        QString title;
+        QStringList contexts;
+    };
+    QList<ContextMenuEntry> contextMenusForContexts(const QStringList &activeContexts) const;
+    void notifyContextMenuClicked(const QString &extensionId, const QString &menuItemId,
+                                  const QString &infoJson);
+    void notifyWebNavigation(const QString &eventName, const QString &detailsJson);
 
     // Called by WebExtensionManager when an extension is unloaded/reloaded:
     // drops its alarms and session storage (both process-lifetime state),
@@ -85,6 +101,10 @@ public slots:
     // response/port model real Chrome has.
     void runtimeSendMessage(const QString &extensionId, const QString &senderContextId,
                              const QString &messageJson);
+    void runtimeSendMessageWithId(const QString &extensionId, const QString &senderContextId,
+                                   const QString &requestId, const QString &messageJson);
+    void runtimeSendResponse(const QString &extensionId, const QString &requestId,
+                             const QString &responseJson);
 
     // --- chrome.permissions ---
     bool hasPermission(const QString &extensionId, const QString &permission) const;
@@ -114,6 +134,27 @@ public slots:
     void actionSetBadgeBackgroundColor(const QString &extensionId, const QString &color);
     void actionSetTitle(const QString &extensionId, const QString &title);
 
+    // --- chrome.notifications ---
+    void notificationsCreate(const QString &extensionId, const QString &notificationId,
+                             const QString &title, const QString &message);
+
+    // --- chrome.declarativeNetRequest ---
+    bool dnrUpdateDynamicRules(const QString &extensionId, const QString &removeRuleIdsJson,
+                               const QString &addRulesJson);
+    QString dnrGetDynamicRules(const QString &extensionId) const;
+
+    // --- chrome.cookies ---
+    QString cookiesGetAll(const QString &extensionId, const QString &detailsJson) const;
+    QString cookiesGet(const QString &extensionId, const QString &detailsJson) const;
+    QString cookiesSet(const QString &extensionId, const QString &detailsJson);
+    QString cookiesRemove(const QString &extensionId, const QString &detailsJson);
+
+    // --- chrome.contextMenus ---
+    void contextMenusCreate(const QString &extensionId, const QString &id,
+                            const QString &title, const QString &contextsJson);
+    void contextMenusRemove(const QString &extensionId, const QString &id);
+    void contextMenusRemoveAll(const QString &extensionId);
+
     // Not emitted by this class on its own — call this from wherever the
     // browser actually renders a per-extension toolbar button once one
     // exists, so chrome.action.onClicked listeners fire correctly.
@@ -122,12 +163,21 @@ public slots:
 signals:
     void messageReceived(const QString &extensionId, const QString &senderContextId,
                           const QString &messageJson);
+    void messageReceivedWithId(const QString &extensionId, const QString &senderContextId,
+                                const QString &requestId, const QString &messageJson);
+    void messageResponse(const QString &extensionId, const QString &requestId,
+                          const QString &responseJson);
     void scriptExecuted(const QString &extensionId, const QString &contextId,
                          const QString &requestId, const QString &resultJson);
     void alarmFired(const QString &extensionId, const QString &name);
     void badgeChanged(const QString &extensionId, const QString &text, const QString &backgroundColor);
     void titleChanged(const QString &extensionId, const QString &title);
     void actionClicked(const QString &extensionId, int tabId);
+    void notificationRequested(const QString &extensionId, const QString &notificationId,
+                               const QString &title, const QString &message);
+    void contextMenuClicked(const QString &extensionId, const QString &menuItemId,
+                            const QString &infoJson);
+    void webNavigationEvent(const QString &eventName, const QString &detailsJson);
 
 private:
     struct AlarmEntry {
@@ -146,6 +196,10 @@ private:
     std::function<bool(int)> m_tabRemove;
     std::function<QString(int)> m_tabUrlLookup;
     std::function<bool(int, const QString &, std::function<void(const QString &)>)> m_scriptRunner;
+    DnrEngine *m_dnrEngine = nullptr;
+    QWebEngineCookieStore *m_cookieStore = nullptr;
+    QList<QNetworkCookie> m_cookies;
+    QList<ContextMenuEntry> m_contextMenus;
 
     // storage.session: in-memory only, extensionId -> {key: jsonEnvelope}
     QHash<QString, QHash<QString, QString>> m_sessionStorage;

@@ -1,5 +1,7 @@
 #include "ChromeExtensionAPI.h"
+#include "DnrEngine.h"
 
+#include <QDateTime>
 #include <QSettings>
 #include <QTimer>
 #include <QJsonDocument>
@@ -7,6 +9,8 @@
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QRegularExpression>
+#include <QUrl>
+#include <QWebEngineCookieStore>
 #include <algorithm>
 
 ChromeExtensionAPI::ChromeExtensionAPI(QObject *parent)
@@ -49,10 +53,45 @@ void ChromeExtensionAPI::setScriptRunner(
     m_scriptRunner = std::move(fn);
 }
 
+void ChromeExtensionAPI::setDnrEngine(DnrEngine *engine)
+{
+    m_dnrEngine = engine;
+}
+
+void ChromeExtensionAPI::setCookieStore(QWebEngineCookieStore *store)
+{
+    m_cookieStore = store;
+    m_cookies.clear();
+    if (!m_cookieStore)
+        return;
+
+    connect(m_cookieStore, &QWebEngineCookieStore::cookieAdded, this,
+            [this](const QNetworkCookie &cookie) {
+                for (int i = 0; i < m_cookies.size(); ++i) {
+                    if (m_cookies.at(i).hasSameIdentifier(cookie)) {
+                        m_cookies[i] = cookie;
+                        return;
+                    }
+                }
+                m_cookies.append(cookie);
+            });
+    connect(m_cookieStore, &QWebEngineCookieStore::cookieRemoved, this,
+            [this](const QNetworkCookie &cookie) {
+                m_cookies.erase(
+                    std::remove_if(m_cookies.begin(), m_cookies.end(),
+                                   [&](const QNetworkCookie &c) { return c.hasSameIdentifier(cookie); }),
+                    m_cookies.end());
+            });
+    m_cookieStore->loadAllCookies();
+}
+
 void ChromeExtensionAPI::clearExtensionState(const QString &extensionId)
 {
     alarmsClearAll(extensionId);
     m_sessionStorage.remove(extensionId);
+    contextMenusRemoveAll(extensionId);
+    if (m_dnrEngine)
+        m_dnrEngine->clearExtension(extensionId);
 }
 
 // --- storage -----------------------------------------------------------
@@ -182,6 +221,18 @@ void ChromeExtensionAPI::runtimeSendMessage(const QString &extensionId, const QS
                                              const QString &messageJson)
 {
     emit messageReceived(extensionId, senderContextId, messageJson);
+}
+
+void ChromeExtensionAPI::runtimeSendMessageWithId(const QString &extensionId, const QString &senderContextId,
+                                                   const QString &requestId, const QString &messageJson)
+{
+    emit messageReceivedWithId(extensionId, senderContextId, requestId, messageJson);
+}
+
+void ChromeExtensionAPI::runtimeSendResponse(const QString &extensionId, const QString &requestId,
+                                              const QString &responseJson)
+{
+    emit messageResponse(extensionId, requestId, responseJson);
 }
 
 // --- permissions ---------------------------------------------------------
@@ -407,4 +458,275 @@ void ChromeExtensionAPI::actionSetTitle(const QString &extensionId, const QStrin
 void ChromeExtensionAPI::notifyActionClicked(const QString &extensionId, int tabId)
 {
     emit actionClicked(extensionId, tabId);
+}
+
+void ChromeExtensionAPI::notificationsCreate(const QString &extensionId,
+                                             const QString &notificationId,
+                                             const QString &title,
+                                             const QString &message)
+{
+    if (!hasPermission(extensionId, QStringLiteral("notifications")))
+        return;
+    emit notificationRequested(extensionId, notificationId, title, message);
+}
+
+bool ChromeExtensionAPI::dnrUpdateDynamicRules(const QString &extensionId,
+                                                const QString &removeRuleIdsJson,
+                                                const QString &addRulesJson)
+{
+    if (!m_dnrEngine)
+        return false;
+    if (!hasPermission(extensionId, QStringLiteral("declarativeNetRequest"))
+        && !hasPermission(extensionId, QStringLiteral("declarativeNetRequestWithHostAccess"))) {
+        return false;
+    }
+
+    QVector<DnrRule> current = m_dnrEngine->dynamicRulesForExtension(extensionId);
+    const QJsonDocument removeDoc = QJsonDocument::fromJson(removeRuleIdsJson.toUtf8());
+    if (removeDoc.isArray()) {
+        QSet<int> toRemove;
+        for (const QJsonValue &v : removeDoc.array())
+            toRemove.insert(v.toInt());
+        current.erase(std::remove_if(current.begin(), current.end(),
+                                     [&](const DnrRule &r) { return toRemove.contains(r.id); }),
+                      current.end());
+    }
+
+    const QVector<DnrRule> added = DnrEngine::parseRulesJson(addRulesJson.toUtf8());
+    QSet<int> addedIds;
+    for (const DnrRule &r : added)
+        addedIds.insert(r.id);
+    current.erase(std::remove_if(current.begin(), current.end(),
+                                 [&](const DnrRule &r) { return addedIds.contains(r.id); }),
+                  current.end());
+    current.append(added);
+
+    m_dnrEngine->setExtensionDynamicRules(extensionId, current);
+    return true;
+}
+
+QString ChromeExtensionAPI::dnrGetDynamicRules(const QString &extensionId) const
+{
+    if (!m_dnrEngine)
+        return QStringLiteral("[]");
+    if (!hasPermission(extensionId, QStringLiteral("declarativeNetRequest"))
+        && !hasPermission(extensionId, QStringLiteral("declarativeNetRequestWithHostAccess"))) {
+        return QStringLiteral("[]");
+    }
+    return QString::fromUtf8(QJsonDocument(DnrEngine::rulesToJson(m_dnrEngine->dynamicRulesForExtension(extensionId)))
+                                 .toJson(QJsonDocument::Compact));
+}
+
+// --- cookies ---------------------------------------------------------------
+
+static QJsonObject cookieToJson(const QNetworkCookie &c)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("name"), QString::fromUtf8(c.name()));
+    o.insert(QStringLiteral("value"), QString::fromUtf8(c.value()));
+    o.insert(QStringLiteral("domain"), c.domain());
+    o.insert(QStringLiteral("hostOnly"), !c.domain().startsWith(QLatin1Char('.')));
+    o.insert(QStringLiteral("path"), c.path());
+    o.insert(QStringLiteral("secure"), c.isSecure());
+    o.insert(QStringLiteral("httpOnly"), c.isHttpOnly());
+    o.insert(QStringLiteral("session"), c.isSessionCookie());
+    if (!c.isSessionCookie() && c.expirationDate().isValid())
+        o.insert(QStringLiteral("expirationDate"), double(c.expirationDate().toSecsSinceEpoch()));
+    return o;
+}
+
+static bool cookieDomainMatches(const QString &cookieDomain, const QString &host)
+{
+    const QString cd = cookieDomain.toLower();
+    const QString h = host.toLower();
+    if (cd.startsWith(QLatin1Char('.'))) {
+        const QString base = cd.mid(1);
+        return h == base || h.endsWith(cd);
+    }
+    return h == cd;
+}
+
+QString ChromeExtensionAPI::cookiesGetAll(const QString &extensionId, const QString &detailsJson) const
+{
+    if (!hasPermission(extensionId, QStringLiteral("cookies")))
+        return QStringLiteral("[]");
+
+    const QJsonObject details = QJsonDocument::fromJson(detailsJson.toUtf8()).object();
+    const QString filterUrl = details.value(QStringLiteral("url")).toString();
+    const QString filterName = details.value(QStringLiteral("name")).toString();
+    const QString filterDomain = details.value(QStringLiteral("domain")).toString();
+    const QString filterPath = details.value(QStringLiteral("path")).toString();
+    const bool hasSecure = details.contains(QStringLiteral("secure"));
+    const bool filterSecure = details.value(QStringLiteral("secure")).toBool();
+    const bool hasSession = details.contains(QStringLiteral("session"));
+    const bool filterSession = details.value(QStringLiteral("session")).toBool();
+
+    QUrl parsedUrl;
+    if (!filterUrl.isEmpty()) {
+        if (!hasHostPermission(extensionId, filterUrl))
+            return QStringLiteral("[]");
+        parsedUrl = QUrl(filterUrl);
+    }
+
+    QJsonArray arr;
+    for (const QNetworkCookie &c : m_cookies) {
+        if (!filterName.isEmpty() && QString::fromUtf8(c.name()) != filterName)
+            continue;
+        if (!filterDomain.isEmpty() && !cookieDomainMatches(c.domain(), filterDomain))
+            continue;
+        if (!filterPath.isEmpty() && c.path() != filterPath)
+            continue;
+        if (hasSecure && c.isSecure() != filterSecure)
+            continue;
+        if (hasSession && c.isSessionCookie() != filterSession)
+            continue;
+        if (parsedUrl.isValid()) {
+            if (!cookieDomainMatches(c.domain(), parsedUrl.host()))
+                continue;
+            const QString reqPath = parsedUrl.path().isEmpty() ? QStringLiteral("/") : parsedUrl.path();
+            if (!c.path().isEmpty() && !reqPath.startsWith(c.path()))
+                continue;
+            if (c.isSecure() && parsedUrl.scheme() != QLatin1String("https"))
+                continue;
+        } else {
+            const QString scheme = c.isSecure() ? QStringLiteral("https://") : QStringLiteral("http://");
+            const QString host = c.domain().startsWith(QLatin1Char('.')) ? c.domain().mid(1) : c.domain();
+            if (!hasHostPermission(extensionId, scheme + host + QStringLiteral("/")))
+                continue;
+        }
+        arr.append(cookieToJson(c));
+    }
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
+QString ChromeExtensionAPI::cookiesGet(const QString &extensionId, const QString &detailsJson) const
+{
+    const QJsonArray arr = QJsonDocument::fromJson(cookiesGetAll(extensionId, detailsJson).toUtf8()).array();
+    if (arr.isEmpty())
+        return QStringLiteral("null");
+    return QString::fromUtf8(QJsonDocument(arr.first().toObject()).toJson(QJsonDocument::Compact));
+}
+
+QString ChromeExtensionAPI::cookiesSet(const QString &extensionId, const QString &detailsJson)
+{
+    if (!m_cookieStore || !hasPermission(extensionId, QStringLiteral("cookies")))
+        return QStringLiteral("null");
+
+    const QJsonObject d = QJsonDocument::fromJson(detailsJson.toUtf8()).object();
+    const QString urlStr = d.value(QStringLiteral("url")).toString();
+    const QUrl url(urlStr);
+    if (!url.isValid() || !hasHostPermission(extensionId, urlStr))
+        return QStringLiteral("null");
+
+    QNetworkCookie cookie(d.value(QStringLiteral("name")).toString().toUtf8(),
+                          d.value(QStringLiteral("value")).toString().toUtf8());
+    const QString domain = d.value(QStringLiteral("domain")).toString();
+    cookie.setDomain(domain.isEmpty() ? url.host() : domain);
+    const QString path = d.value(QStringLiteral("path")).toString();
+    cookie.setPath(path.isEmpty() ? QStringLiteral("/") : path);
+    cookie.setSecure(d.value(QStringLiteral("secure")).toBool(url.scheme() == QLatin1String("https")));
+    cookie.setHttpOnly(d.value(QStringLiteral("httpOnly")).toBool(false));
+    if (d.contains(QStringLiteral("expirationDate"))) {
+        const qint64 secs = qint64(d.value(QStringLiteral("expirationDate")).toDouble());
+        cookie.setExpirationDate(QDateTime::fromSecsSinceEpoch(secs));
+    }
+
+    m_cookieStore->setCookie(cookie, url);
+    return QString::fromUtf8(QJsonDocument(cookieToJson(cookie)).toJson(QJsonDocument::Compact));
+}
+
+QString ChromeExtensionAPI::cookiesRemove(const QString &extensionId, const QString &detailsJson)
+{
+    if (!m_cookieStore || !hasPermission(extensionId, QStringLiteral("cookies")))
+        return QStringLiteral("null");
+
+    const QJsonObject d = QJsonDocument::fromJson(detailsJson.toUtf8()).object();
+    const QString urlStr = d.value(QStringLiteral("url")).toString();
+    const QString name = d.value(QStringLiteral("name")).toString();
+    const QUrl url(urlStr);
+    if (!url.isValid() || name.isEmpty() || !hasHostPermission(extensionId, urlStr))
+        return QStringLiteral("null");
+
+    for (const QNetworkCookie &c : m_cookies) {
+        if (QString::fromUtf8(c.name()) == name && cookieDomainMatches(c.domain(), url.host())) {
+            m_cookieStore->deleteCookie(c, url);
+            QJsonObject out;
+            out.insert(QStringLiteral("url"), urlStr);
+            out.insert(QStringLiteral("name"), name);
+            return QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
+        }
+    }
+    return QStringLiteral("null");
+}
+
+// --- contextMenus ----------------------------------------------------------
+
+void ChromeExtensionAPI::contextMenusCreate(const QString &extensionId, const QString &id,
+                                              const QString &title, const QString &contextsJson)
+{
+    if (!hasPermission(extensionId, QStringLiteral("contextMenus")) || id.isEmpty() || title.isEmpty())
+        return;
+
+    contextMenusRemove(extensionId, id);
+    ContextMenuEntry entry;
+    entry.extensionId = extensionId;
+    entry.id = id;
+    entry.title = title;
+    const QJsonArray arr = QJsonDocument::fromJson(contextsJson.toUtf8()).array();
+    for (const QJsonValue &v : arr) {
+        if (v.isString())
+            entry.contexts.append(v.toString());
+    }
+    if (entry.contexts.isEmpty())
+        entry.contexts << QStringLiteral("page");
+    m_contextMenus.append(entry);
+}
+
+void ChromeExtensionAPI::contextMenusRemove(const QString &extensionId, const QString &id)
+{
+    m_contextMenus.erase(
+        std::remove_if(m_contextMenus.begin(), m_contextMenus.end(),
+                       [&](const ContextMenuEntry &e) {
+                           return e.extensionId == extensionId && e.id == id;
+                       }),
+        m_contextMenus.end());
+}
+
+void ChromeExtensionAPI::contextMenusRemoveAll(const QString &extensionId)
+{
+    m_contextMenus.erase(
+        std::remove_if(m_contextMenus.begin(), m_contextMenus.end(),
+                       [&](const ContextMenuEntry &e) { return e.extensionId == extensionId; }),
+        m_contextMenus.end());
+}
+
+QList<ChromeExtensionAPI::ContextMenuEntry> ChromeExtensionAPI::contextMenusForContexts(
+    const QStringList &activeContexts) const
+{
+    QList<ContextMenuEntry> out;
+    for (const ContextMenuEntry &e : m_contextMenus) {
+        if (e.contexts.contains(QStringLiteral("all"))) {
+            out.append(e);
+            continue;
+        }
+        for (const QString &ctx : activeContexts) {
+            if (e.contexts.contains(ctx)) {
+                out.append(e);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+void ChromeExtensionAPI::notifyContextMenuClicked(const QString &extensionId,
+                                                  const QString &menuItemId,
+                                                  const QString &infoJson)
+{
+    emit contextMenuClicked(extensionId, menuItemId, infoJson);
+}
+
+void ChromeExtensionAPI::notifyWebNavigation(const QString &eventName, const QString &detailsJson)
+{
+    emit webNavigationEvent(eventName, detailsJson);
 }

@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QEvent>
+#include <QSettings>
 #include <QPixmap>
 #include <QVBoxLayout>
 #include <QRandomGenerator>
@@ -40,18 +41,58 @@ void EasterEggPopup::keyPressEvent(QKeyEvent *event) {
     close();
 }
 
+namespace {
+bool g_disabledForRun = false;
+const char *kDisableEasterEggKey = "browser/disableEasterEgg";
+} // namespace
+
+void IdleEasterEgg::setDisabledForRun(bool disabled)
+{
+    g_disabledForRun = disabled;
+}
+
+void IdleEasterEgg::setPersistedDisabled(bool disabled)
+{
+    QSettings().setValue(QString::fromLatin1(kDisableEasterEggKey), disabled);
+}
+
+bool IdleEasterEgg::isDisabled()
+{
+    if (g_disabledForRun)
+        return true;
+    const QString env = qEnvironmentVariable("CLOUDAR_NO_EASTER_EGG").trimmed().toLower();
+    if (env == QLatin1String("1") || env == QLatin1String("true") || env == QLatin1String("yes"))
+        return true;
+    return QSettings().value(QString::fromLatin1(kDisableEasterEggKey), false).toBool();
+}
+
 IdleEasterEgg::IdleEasterEgg(QMainWindow *window, QObject *parent)
     : QObject(parent), m_window(window) {
     m_idleTimer = new QTimer(this);
     m_idleTimer->setSingleShot(true);
     connect(m_idleTimer, &QTimer::timeout, this, &IdleEasterEgg::onIdleTimeout);
-    m_idleTimer->start(m_idleThresholdMs);
-
-    qApp->installEventFilter(this);
+    if (!isDisabled()) {
+        m_idleTimer->start(m_idleThresholdMs);
+        qApp->installEventFilter(this);
+    }
 }
 
 IdleEasterEgg::~IdleEasterEgg() {
     cleanup();
+}
+
+void IdleEasterEgg::setActive(bool active)
+{
+    if (!active) {
+        qApp->removeEventFilter(this);
+        cleanup();
+        return;
+    }
+    if (!isDisabled() && m_idleTimer) {
+        qApp->removeEventFilter(this);
+        qApp->installEventFilter(this);
+        m_idleTimer->start(m_idleThresholdMs);
+    }
 }
 
 void IdleEasterEgg::cleanup() {
@@ -89,7 +130,7 @@ void IdleEasterEgg::onIdleTimeout() {
 }
 
 void IdleEasterEgg::showEasterEgg() {
-    if (m_currentPopup) return;
+    if (m_currentPopup || isDisabled()) return;
 
     QString eggDir = BrowserResources::getAppRootDir() + "/Easter_Egg";
     QDir dir(eggDir);

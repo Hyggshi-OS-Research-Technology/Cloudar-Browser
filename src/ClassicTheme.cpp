@@ -320,6 +320,27 @@ void paintClassicReader(QPainter &p, const QColor &c, int s)
     p.drawLine(QPointF(s * 0.34, s * 0.64), QPointF(s * 0.56, s * 0.64));
 }
 
+void paintClassicBell(QPainter &p, const QColor &c, int s)
+{
+    QPen pen(c, qMax(1.3, s * 0.09));
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    QPainterPath bell;
+    bell.moveTo(s * 0.24, s * 0.68);
+    bell.lineTo(s * 0.30, s * 0.60);
+    bell.lineTo(s * 0.30, s * 0.42);
+    bell.cubicTo(s * 0.30, s * 0.24, s * 0.70, s * 0.24, s * 0.70, s * 0.42);
+    bell.lineTo(s * 0.70, s * 0.60);
+    bell.lineTo(s * 0.76, s * 0.68);
+    bell.closeSubpath();
+    p.drawPath(bell);
+    // Clapper arc at bottom & top finial
+    p.drawArc(QRectF(s * 0.41, s * 0.66, s * 0.18, s * 0.16), 180 * 16, 180 * 16);
+    p.drawLine(QPointF(s * 0.50, s * 0.18), QPointF(s * 0.50, s * 0.25));
+}
+
 } // namespace
 
 namespace Theme {
@@ -480,6 +501,7 @@ static void paintGlyph(QPainter &p, const QString &name, const QColor &color, in
     else if (name == "plus")       paintClassicPlus(p, color, s);
     else if (name == "reader")     paintClassicReader(p, color, s);
     else if (name == "close")      paintCloseCross(p, color, s);
+    else if (name == "bell")       paintClassicBell(p, color, s);
 }
 
 QIcon icon(const QString &name, int size)
@@ -491,7 +513,9 @@ QIcon icon(const QString &name, int size)
     static QHash<QString, QIcon> modernCache;
     const bool classic = current() == ThemeStyle::Classic;
     QHash<QString, QIcon> &cache = classic ? classicCache : modernCache;
-    const QString cacheKey = QStringLiteral("%1@%2").arg(name).arg(size);
+    const QString cacheKey = classic
+        ? QStringLiteral("%1@%2").arg(name).arg(size)
+        : QStringLiteral("%1@%2:%3").arg(name).arg(size).arg(ThemeManager::instance().prefersDark() ? 1 : 0);
     const auto hit = cache.constFind(cacheKey);
     if (hit != cache.constEnd())
         return hit.value();

@@ -21,10 +21,12 @@ find_package(Qt6 REQUIRED COMPONENTS
     WebChannel
 )
 
-# CrxInstaller uses zlib directly for raw-DEFLATE. On Windows there is no
-# system zlib, so the Windows build job installs one via vcpkg; everywhere else
-# CMake's FindZLIB picks up the distro package.
+# CrxInstaller uses zlib directly for raw-DEFLATE and OpenSSL for CRX3
+# signature verification. On Windows there is no system zlib, so the Windows
+# build job installs one via vcpkg; everywhere else CMake's FindZLIB picks up
+# the distro package.
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 set(SOURCES
     src/main.cpp
@@ -38,6 +40,7 @@ set(SOURCES
     src/ChromeExtensionAPI.cpp
     src/ClassicTheme.cpp
     src/CrxInstaller.cpp
+    src/DnrEngine.cpp
     src/DownloadManager.cpp
     src/DevToolsWindow.cpp
     src/ExtensionManager.cpp
@@ -65,6 +68,7 @@ set(SOURCES
     src/SettingsDialog.cpp
     src/SpinnerWidget.cpp
     src/SplitView.cpp
+    src/TabDragPreview.cpp
     src/TabPreviewPopup.cpp
     src/ThemeManager.cpp
     src/TitleBar.cpp
@@ -86,6 +90,7 @@ set(HEADERS
     src/ChromeExtensionAPI.h
     src/ClassicTheme.h
     src/CrxInstaller.h
+    src/DnrEngine.h
     src/DownloadManager.h
     src/DevToolsWindow.h
     src/ExtensionManager.h
@@ -114,6 +119,7 @@ set(HEADERS
     src/SettingsDialog.h
     src/SpinnerWidget.h
     src/SplitView.h
+    src/TabDragPreview.h
     src/TabPreviewPopup.h
     src/ThemeManager.h
     src/TitleBar.h
@@ -150,6 +156,7 @@ target_link_libraries(cloudar-browser PRIVATE
     Qt6::Network
     Qt6::WebChannel
     ZLIB::ZLIB
+    OpenSSL::Crypto
 )
 
 # ---------------------------------------------------------------------------
@@ -196,6 +203,26 @@ if(CLOUDAR_BUILD_TESTS)
     target_include_directories(tst_webshortcutstore PRIVATE src)
     target_link_libraries(tst_webshortcutstore PRIVATE Qt6::Core Qt6::Test)
     add_test(NAME tst_webshortcutstore COMMAND tst_webshortcutstore)
+
+    add_executable(tst_crxinstaller
+        tests/tst_crxinstaller.cpp
+        src/CrxInstaller.cpp
+        src/CrxInstaller.h
+        src/WebExtensionManifest.cpp
+        src/WebExtensionManifest.h
+    )
+    target_include_directories(tst_crxinstaller PRIVATE src)
+    target_link_libraries(tst_crxinstaller PRIVATE Qt6::Core Qt6::Network Qt6::Test ZLIB::ZLIB OpenSSL::Crypto)
+    add_test(NAME tst_crxinstaller COMMAND tst_crxinstaller)
+
+    add_executable(tst_dnr
+        tests/tst_dnr.cpp
+        src/DnrEngine.cpp
+        src/DnrEngine.h
+    )
+    target_include_directories(tst_dnr PRIVATE src)
+    target_link_libraries(tst_dnr PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME tst_dnr COMMAND tst_dnr)
 endif()
 
 install(TARGETS cloudar-browser RUNTIME DESTINATION bin)

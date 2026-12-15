@@ -47,6 +47,18 @@ public:
     bool prefersDark() const;
     QString colorModeKey() const;                // "system" | "light" | "dark"
 
+    // --- UI customization (Modern chrome) -----------------------------------
+    QString uiDensity() const;                   // "compact" | "comfortable" | "spacious"
+    void setUiDensity(const QString &density);
+    QString omniboxStyle() const;                // "pill" | "rounded" | "square"
+    void setOmniboxStyle(const QString &style);
+    QString tabShape() const;                    // "rounded" | "pill" | "sharp"
+    void setTabShape(const QString &shape);
+    int fontScale() const;                       // 90..120 (%)
+    void setFontScale(int percent);
+    // Notifies every open MainWindow to re-read layout/toolbar QSettings.
+    void notifyLayoutChanged();
+
     // The OS colour scheme, and whether this Qt build can observe it at all.
     static bool systemColorSchemeQueryable();
     static bool systemPrefersDark();
@@ -89,6 +101,9 @@ signals:
     // Emitted when what is on screen changes: the user picked a mode, or the OS
     // flipped while the preference is System. Consumers re-read prefersDark().
     void colorModeChanged(bool dark);
+    // Emitted when UI density, omnibox/tab shape, font scale, or toolbar/sidebar
+    // layout preferences change so every open window updates live.
+    void appearanceChanged();
 
 private:
     explicit ThemeManager(QObject *parent = nullptr);

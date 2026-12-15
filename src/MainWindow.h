@@ -40,6 +40,7 @@
 
 class QSplitter;
 class QMenu;
+class QToolButton;
 // Overridden events: declared rather than included, so MainWindow.h keeps its
 // include list small. QWidget.h does not pull in every event type.
 class QCloseEvent;
@@ -79,6 +80,7 @@ public:
     void openUrl(const QUrl &url);
     void setSidebarVisible(bool visible);
     MemorySaver *memorySaver() const { return m_memorySaver; }
+    NotificationPresenter *notificationPresenter() const { return m_notifications; }
     bool isIncognito() const { return m_isIncognito; }
 
 protected:
@@ -96,7 +98,9 @@ public slots:
     // Where the sidebar's tear-off gesture lands: the tab is removed from this
     // window and rebuilt in a new one. MainWindow owns the window-creation
     // policy, which is why the sidebar only reports the gesture.
-    void tearOffTab(int index);
+    void tearOffTab(int index, const QPoint &globalPos = QPoint());
+    void mergeTabToWindow(int index, BrowserTabWidget *targetTabs, int insertIndex);
+    void showNotificationCenter();
 
 private slots:
     void navigateToAddressBarInput();
@@ -115,6 +119,7 @@ private slots:
     void openLocalFolder();
     // A notification was activated: raise the tab whose page sent it.
     void focusPageForNotification(const QUrl &origin);
+    void updateNotificationBadge();
     // "Create web shortcut..." for the current page, and the menu that launches
     // the ones that already exist.
     void createShortcutForCurrentPage();
@@ -187,6 +192,8 @@ private:
     // notification presenter; see NotificationPresenter.h for what this build
     // does *not* do with them.
     NotificationPresenter *m_notifications = nullptr;
+    QToolButton *m_notificationButton = nullptr;
+    QAction *m_notificationsMenuAction = nullptr;
     // Web shortcuts (roadmap item 7). QSettings-backed, see WebShortcutStore.h.
     WebShortcutStore *m_shortcuts = nullptr;
     SettingsBridge *m_settingsBridge = nullptr;

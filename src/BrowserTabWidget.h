@@ -16,6 +16,7 @@
 
 class QTimer;
 class QToolButton;
+class QMimeData;
 class TabPreviewPopup;
 class WebExtensionManager;
 class FaviconStore;
@@ -34,6 +35,7 @@ public:
     // the page's URL scheme so ordinary websites never see it.
     explicit BrowserTabWidget(QWebEngineProfile *profile, QWebChannel *channel,
                                QWidget *parent = nullptr);
+    ~BrowserTabWidget() override;
 
     QWebEngineView *addNewTab(const QUrl &url = QUrl("cloudar://newtab"),
                                bool makeCurrent = true);
@@ -93,6 +95,10 @@ public:
     QIcon tabIcon(int index) const;
     QPixmap tabThumbnail(int index) const;
 
+    /// Extracts a navigable URL (or search-engine URL for plain text) from
+    /// drag-and-drop MIME data (links, images, or selected text).
+    static QUrl urlFromMimeData(const QMimeData *mime);
+
     // The hover card is a top-level window, so it survives its parent being
     // hidden or moved into a split view. Any caller that changes what is on
     // screen (the split-view toggle, window close) has to dismiss it or it
@@ -122,6 +128,8 @@ public:
         QIcon icon;
     };
     bool snapshotTab(int index, TabSnapshot *snapshot) const;
+    QWebEngineView *insertSnapshotTab(const TabSnapshot &snapshot, int insertIndex = -1,
+                                      bool makeCurrent = true);
 
     void showTabContextMenu(int index, const QPoint &globalPos);
     void reopenClosedTab();
@@ -137,6 +145,9 @@ signals:
     void loadFinishedForCurrentTab(bool ok);
     void currentTabChanged(int index);
     void tabsChanged();
+    // Emitted when a horizontal tab strip drag is released outside the strip.
+    void tabTearOffRequested(int index, const QPoint &globalPos);
+    void tabMergeRequested(int index, BrowserTabWidget *targetTabs, int insertIndex);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     void permissionRequested(const QWebEnginePermission &permission);
 #else
@@ -174,9 +185,9 @@ private:
     TabPreviewPopup *m_previewPopup;
     QTimer *m_previewTimer;
     int m_hoveredTabIndex = -1;
-    // URL of every tab that Memory Saver has slept, keyed by tab index and
-    // dropped again when the tab is woken or closed.
-    QHash<int, QString> m_sleptUrls;
+    // URL of every tab that Memory Saver has slept, keyed by its placeholder
+    // widget pointer so tab moves and closures can never desync the mapping.
+    QHash<QWidget *, QString> m_sleptUrls;
 
     void captureThumbnail(QWebEngineView *view);
     void showPreviewForTab(int index);

@@ -141,6 +141,27 @@ public slots:
     void resetAllFlags();
     void relaunch();
 
+    // UI Customization (density, omnibox/tab shape, font scale, tab behavior)
+    void setUiDensity(const QString &density);
+    void setOmniboxStyle(const QString &style);
+    void setTabShape(const QString &shape);
+    void setFontScale(int percent);
+    void setTabHoverPreview(bool enabled);
+    void setTabTearOffEnabled(bool enabled);
+    void setAutoOpenDownloadFolder(bool enabled);
+    void resetCustomization();
+
+    // Notifications & Notification Center
+    void setNotificationsEnabled(bool enabled);
+    void setNotificationsDoNotDisturb(bool dnd);
+    void setNotificationsPosition(const QString &pos);
+    void setNotificationsDurationSec(int sec);
+    void setNotificationsDeliveryMode(const QString &mode);
+    void setNotificationsOsDelivery(bool enabled);
+    void sendTestNotification();
+    void clearNotificationHistory();
+    QString notificationHistoryJson() const;
+
     QString appVersion() const;
 
 signals:

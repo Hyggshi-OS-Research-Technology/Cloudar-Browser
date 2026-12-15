@@ -175,8 +175,7 @@ void DownloadManager::handleDownloadRequested(QWebEngineDownloadRequest *downloa
                 rec->progress = total > 0
                     ? int((download->receivedBytes() * 100) / total)
                     : 0;
-                if (m_list)
-                    syncList();
+                syncList();
             });
 
     connect(download, &QWebEngineDownloadRequest::stateChanged, this,
@@ -194,11 +193,11 @@ void DownloadManager::handleDownloadRequested(QWebEngineDownloadRequest *downloa
                     rec->progress = 100;
                     rec->paused = false;
                     rec->request = nullptr;
-                    // Show the user what just landed instead of leaving
-                    // them to go find it themselves.
-                    QDesktopServices::openUrl(
-                        QUrl::fromLocalFile(QFileInfo(rec->path).absolutePath()));
-                    showDialog();
+                    emit downloadCompleted(rec->filename, rec->path);
+                    if (QSettings().value(QStringLiteral("downloads/autoOpenFolder"), false).toBool()) {
+                        QDesktopServices::openUrl(
+                            QUrl::fromLocalFile(QFileInfo(rec->path).absolutePath()));
+                    }
                     break;
                 case QWebEngineDownloadRequest::DownloadCancelled:
                 case QWebEngineDownloadRequest::DownloadInterrupted:
@@ -207,6 +206,8 @@ void DownloadManager::handleDownloadRequested(QWebEngineDownloadRequest *downloa
                     rec->cancelled = true;
                     rec->paused = false;
                     rec->request = nullptr;
+                    if (state == QWebEngineDownloadRequest::DownloadInterrupted)
+                        emit downloadFailed(rec->filename);
                     break;
                 default:
                     // DownloadState has five values and none of them is
@@ -215,8 +216,7 @@ void DownloadManager::handleDownloadRequested(QWebEngineDownloadRequest *downloa
                     rec->paused = download->isPaused();
                     break;
                 }
-                if (m_list)
-                    syncList();
+                syncList();
             });
 
     // pause()/resume() flip isPaused() without changing the state, so without
@@ -227,13 +227,11 @@ void DownloadManager::handleDownloadRequested(QWebEngineDownloadRequest *downloa
                 if (row < 0)
                     return;
                 m_records[row].paused = download->isPaused();
-                if (m_list)
-                    syncList();
+                syncList();
             });
 
     download->accept();
     syncList();
-    showDialog();
 }
 
 void DownloadManager::openDownload(const QString &filename)

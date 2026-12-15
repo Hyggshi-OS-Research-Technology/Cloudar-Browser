@@ -58,6 +58,8 @@ public:
 
 signals:
     void changed();
+    void downloadCompleted(const QString &filename, const QString &path);
+    void downloadFailed(const QString &filename);
 
 private:
     QWidget *m_parentWidget;

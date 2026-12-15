@@ -6,6 +6,8 @@
 #include <QSet>
 #include <QMutex>
 
+#include "DnrEngine.h"
+
 class AdBlockInterceptor : public QWebEngineUrlRequestInterceptor {
     Q_OBJECT
 
@@ -19,6 +21,8 @@ public:
     int getBlockedCount() const { return m_blockedCount; }
     void resetCount();
 
+    DnrEngine *dnrEngine() { return &m_dnrEngine; }
+
 signals:
     void blockedCountChanged(int count);
 
@@ -30,6 +34,7 @@ private:
     mutable QMutex m_mutex;
     QSet<QString> m_adDomains;
     QSet<QString> m_adPathPatterns;
+    DnrEngine m_dnrEngine;
 };
 
 #endif // AD_BLOCK_H

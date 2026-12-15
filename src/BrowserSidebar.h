@@ -34,6 +34,17 @@ public:
     // half. Drops back onto the list are reorders; a release outside this
     // window's frame tears the tab off into a new window.
     void beginTabDrag(int index, QWidget *rowWidget);
+
+    // --- External drop indicators (used by horizontal-strip tear-off) --------
+    // Show a drop indicator at the given global position, as if a tab were
+    // hovering over that row. Delegates to updateDropIndicator() internally.
+    void showExternalDropIndicatorAtGlobalPos(const QPoint &globalPos);
+    // Clear any visible indicator (wraps clearDropIndicator()).
+    void clearExternalDropIndicator();
+    // Return the gap index (0 = above first row … count = below last) that
+    // corresponds to the given global position, so the caller knows where to
+    // insert a merged tab. Returns 0 if the sidebar is empty.
+    int dropIndexAtGlobalPos(const QPoint &globalPos) const;
     // A row reports the press half of the gesture, because the rebuilds happen
     // between press and the first move that would start a drag: activating a tab
     // on press emits currentTabChanged, and if that rebuilt the list the row
@@ -50,7 +61,8 @@ signals:
     void expandedChanged(bool expanded);
     // The user released a dragged tab outside the window. MainWindow owns the
     // window-creation policy, this widget only reports the gesture.
-    void tabTearOffRequested(int index);
+    void tabTearOffRequested(int index, const QPoint &globalPos);
+    void tabMergeRequested(int index, BrowserTabWidget *targetTabs, int insertIndex);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;

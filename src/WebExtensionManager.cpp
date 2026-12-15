@@ -1,8 +1,12 @@
 #include "WebExtensionManager.h"
 #include "ChromeExtensionAPI.h"
+#include "DnrEngine.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStandardPaths>
 #include <QSettings>
 #include <QWebEngineProfile>
@@ -28,13 +32,14 @@ static QString jsStringArrayLiteral(const QStringList &list)
     return '[' + quoted.join(',') + ']';
 }
 
-static QString jsManifestObjectLiteral(const WebExtensionManifest &m)
+static QString jsManifestObjectLiteral(const WebExtensionManifest &m, const QString &rootDir)
 {
+    const QString rootUrl = QUrl::fromLocalFile(QDir(rootDir).absolutePath() + "/").toString();
     return QStringLiteral(
-               "{\"name\":%1,\"version\":%2,\"description\":%3,\"permissions\":%4,\"hostPermissions\":%5}")
+               "{\"name\":%1,\"version\":%2,\"description\":%3,\"permissions\":%4,\"hostPermissions\":%5,\"__rootUrl\":%6}")
         .arg(jsStringLiteral(m.name), jsStringLiteral(m.version),
              jsStringLiteral(m.description), jsStringArrayLiteral(m.permissions),
-             jsStringArrayLiteral(m.hostPermissions));
+             jsStringArrayLiteral(m.hostPermissions), jsStringLiteral(rootUrl));
 }
 
 WebExtensionManager::WebExtensionManager(QWebEngineProfile *profile, QObject *parent)
@@ -58,6 +63,21 @@ WebExtensionManager::WebExtensionManager(QWebEngineProfile *profile, QObject *pa
         }
         return {};
     });
+    connect(m_bridge, &ChromeExtensionAPI::notificationRequested, this,
+            [this](const QString &extId, const QString &, const QString &title, const QString &msg) {
+                QString extName = extId;
+                for (const LoadedWebExtension &e : m_extensions) {
+                    if (e.id == extId && !e.manifest.name.isEmpty()) {
+                        extName = e.manifest.name;
+                        break;
+                    }
+                }
+                if (m_notificationHandler)
+                    m_notificationHandler(extName, title, msg);
+            });
+
+    if (m_profile)
+        m_bridge->setCookieStore(m_profile->cookieStore());
 
     QDir().mkpath(extensionsRootDir());
     reload();
@@ -89,6 +109,38 @@ void WebExtensionManager::setScriptRunner(
     std::function<bool(int, const QString &, std::function<void(const QString &)>)> fn)
 {
     m_bridge->setScriptRunner(std::move(fn));
+}
+
+void WebExtensionManager::setNotificationHandler(
+    std::function<void(const QString &, const QString &, const QString &)> handler)
+{
+    m_notificationHandler = std::move(handler);
+}
+
+void WebExtensionManager::setDnrEngine(DnrEngine *engine)
+{
+    m_dnrEngine = engine;
+    m_bridge->setDnrEngine(engine);
+    if (!m_dnrEngine)
+        return;
+    for (const LoadedWebExtension &ext : m_extensions) {
+        if (!ext.enabled)
+            continue;
+        if (!ext.manifest.hasPermission(QStringLiteral("declarativeNetRequest"))
+            && !ext.manifest.hasPermission(QStringLiteral("declarativeNetRequestWithHostAccess"))) {
+            continue;
+        }
+        QVector<DnrRule> staticRules;
+        const QDir dir(ext.rootDir);
+        for (const DeclarativeRuleResource &res : ext.manifest.ruleResources) {
+            if (!res.enabled)
+                continue;
+            QFile f(dir.filePath(res.path));
+            if (f.open(QIODevice::ReadOnly))
+                staticRules.append(DnrEngine::parseRulesJson(f.readAll()));
+        }
+        m_dnrEngine->setExtensionStaticRules(ext.id, staticRules);
+    }
 }
 
 QString WebExtensionManager::readFile(const QString &path) const
@@ -201,6 +253,20 @@ void WebExtensionManager::loadOne(const QString &dirPath)
     if (ext.enabled) {
         injectContentScripts(ext);
         startBackgroundPage(ext);
+        if (m_dnrEngine
+            && (ext.manifest.hasPermission(QStringLiteral("declarativeNetRequest"))
+                || ext.manifest.hasPermission(QStringLiteral("declarativeNetRequestWithHostAccess")))) {
+            QVector<DnrRule> staticRules;
+            const QDir dir(ext.rootDir);
+            for (const DeclarativeRuleResource &res : ext.manifest.ruleResources) {
+                if (!res.enabled)
+                    continue;
+                QFile f(dir.filePath(res.path));
+                if (f.open(QIODevice::ReadOnly))
+                    staticRules.append(DnrEngine::parseRulesJson(f.readAll()));
+            }
+            m_dnrEngine->setExtensionStaticRules(ext.id, staticRules);
+        }
     }
 
     m_extensions.append(ext);
@@ -210,7 +276,7 @@ void WebExtensionManager::injectContentScripts(const LoadedWebExtension &ext)
 {
     QWebEngineScriptCollection *scripts = m_profile->scripts();
     const QDir dir(ext.rootDir);
-    const QString manifestLiteral = jsManifestObjectLiteral(ext.manifest);
+    const QString manifestLiteral = jsManifestObjectLiteral(ext.manifest, ext.rootDir);
 
     for (int i = 0; i < ext.manifest.contentScripts.size(); ++i) {
         const ContentScriptEntry &entry = ext.manifest.contentScripts.at(i);
@@ -248,7 +314,24 @@ void WebExtensionManager::startBackgroundPage(LoadedWebExtension &ext)
         return;
 
     QString wrapped = bootstrapWrapper(ext.id, "background", scriptBody, QString());
-    wrapped.replace("__lbExtManifest_" + ext.id, jsManifestObjectLiteral(ext.manifest));
+    wrapped.replace("__lbExtManifest_" + ext.id, jsManifestObjectLiteral(ext.manifest, ext.rootDir));
+
+    QSettings settings;
+    const QString verKey = QStringLiteral("webextensions/installedVersion/%1").arg(ext.id);
+    const QString prevVer = settings.value(verKey).toString();
+    QString installedDispatch;
+    if (prevVer.isEmpty()) {
+        installedDispatch = QStringLiteral(
+            "\nsetTimeout(function(){ if (window.chrome && window.chrome.runtime && window.chrome.runtime.__dispatchInstalled) "
+            "window.chrome.runtime.__dispatchInstalled({reason:\"install\"}); }, 0);");
+        settings.setValue(verKey, ext.manifest.version);
+    } else if (prevVer != ext.manifest.version) {
+        installedDispatch = QStringLiteral(
+            "\nsetTimeout(function(){ if (window.chrome && window.chrome.runtime && window.chrome.runtime.__dispatchInstalled) "
+            "window.chrome.runtime.__dispatchInstalled({reason:\"update\",previousVersion:%1}); }, 0);")
+            .arg(jsStringLiteral(prevVer));
+        settings.setValue(verKey, ext.manifest.version);
+    }
 
     QWebEnginePage *page = new QWebEnginePage(m_profile, this);
     page->setWebChannel(m_apiChannel); // world 0 (MainWorld) — this page is entirely our own content
@@ -256,7 +339,7 @@ void WebExtensionManager::startBackgroundPage(LoadedWebExtension &ext)
     const QString html = QStringLiteral(
                               "<!DOCTYPE html><html><head><script>%1</script></head>"
                               "<body></body></html>")
-                              .arg(shimSource() + "\n" + wrapped);
+                              .arg(shimSource() + "\n" + wrapped + installedDispatch);
     page->setHtml(html, QUrl::fromLocalFile(dir.absolutePath() + "/"));
     ext.backgroundPage = page;
 }
@@ -266,6 +349,45 @@ void WebExtensionManager::attachToPage(QWebEnginePage *page)
     if (!page)
         return;
     page->setWebChannel(m_apiChannel, EXTENSIONS_WORLD_ID);
+
+    auto makeNavJson = [page](const QString &errorText = QString()) -> QString {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("url"), page->url().toString());
+        obj.insert(QStringLiteral("frameId"), 0);
+        obj.insert(QStringLiteral("timeStamp"), double(QDateTime::currentMSecsSinceEpoch()));
+        if (!errorText.isEmpty())
+            obj.insert(QStringLiteral("error"), errorText);
+        return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    };
+
+    connect(page, &QWebEnginePage::loadStarted, this, [this, makeNavJson]() {
+        const QString json = makeNavJson();
+        m_bridge->notifyWebNavigation(QStringLiteral("onBeforeNavigate"), json);
+        m_bridge->notifyWebNavigation(QStringLiteral("onCommitted"), json);
+    });
+    connect(page, &QWebEnginePage::loadFinished, this, [this, makeNavJson](bool ok) {
+        if (ok)
+            m_bridge->notifyWebNavigation(QStringLiteral("onCompleted"), makeNavJson());
+        else
+            m_bridge->notifyWebNavigation(QStringLiteral("onErrorOccurred"), makeNavJson(QStringLiteral("net::ERR_FAILED")));
+    });
+}
+
+QList<WebExtensionManager::ExtensionMenuItem> WebExtensionManager::contextMenusForContexts(
+    const QStringList &activeContexts) const
+{
+    QList<ExtensionMenuItem> out;
+    for (const auto &entry : m_bridge->contextMenusForContexts(activeContexts)) {
+        out.append({entry.extensionId, entry.id, entry.title});
+    }
+    return out;
+}
+
+void WebExtensionManager::triggerContextMenuClick(const QString &extensionId,
+                                                  const QString &menuItemId,
+                                                  const QString &infoJson)
+{
+    m_bridge->notifyContextMenuClicked(extensionId, menuItemId, infoJson);
 }
 
 void WebExtensionManager::setEnabled(const QString &extensionId, bool enabled)

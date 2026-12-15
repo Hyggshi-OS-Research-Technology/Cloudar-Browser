@@ -3,6 +3,7 @@
 #include "HistoryManager.h"
 #include "MainWindow.h"
 #include "MemorySaver.h"
+#include "NotificationPresenter.h"
 #include "PerformanceProfile.h"
 #include "ClassicTheme.h"
 #include "Language.h"
@@ -117,6 +118,32 @@ QString SettingsBridge::getAll() const
     obj["showHomeButton"] = settings.value("browser/showHomeButton", true).toBool();
     obj["restartRequired"] = restartRequired();
     obj["showBookmarkBar"] = settings.value("browser/bookmarkBarVisible", true).toBool();
+
+    // Customization
+    obj["sidebarEnabled"] = settings.value("browser/sidebarEnabled", true).toBool();
+    obj["uiDensity"] = ThemeManager::instance().uiDensity();
+    obj["omniboxStyle"] = ThemeManager::instance().omniboxStyle();
+    obj["tabShape"] = ThemeManager::instance().tabShape();
+    obj["fontScale"] = ThemeManager::instance().fontScale();
+    obj["tabHoverPreview"] = settings.value("browser/tabHoverPreview", true).toBool();
+    obj["tabTearOffEnabled"] = settings.value("browser/tabTearOffEnabled", true).toBool();
+    obj["autoOpenDownloadFolder"] = settings.value("downloads/autoOpenFolder", false).toBool();
+
+    // Notifications
+    obj["notificationsEnabled"] = settings.value("notifications/enabled", true).toBool();
+    obj["notificationsDnd"] = settings.value("notifications/doNotDisturb", false).toBool();
+    obj["notificationsPosition"] = settings.value("notifications/position", "bottom-right").toString();
+    obj["notificationsDurationSec"] = qBound(2, settings.value("notifications/durationSec", 6).toInt(), 30);
+    {
+        QString mode = settings.value("notifications/deliveryMode").toString().trimmed().toLower();
+        if (mode != "system" && mode != "both" && mode != "background" && mode != "in-app") {
+            mode = settings.value("notifications/osDelivery", true).toBool()
+                ? QStringLiteral("system") : QStringLiteral("in-app");
+        }
+        obj["notificationsDeliveryMode"] = mode;
+    }
+    obj["notificationsOsDelivery"] = settings.value("notifications/osDelivery", true).toBool();
+    obj["notificationsOsSupported"] = NotificationPresenter::osNotificationsSupported();
     obj["platform"] = QSysInfo::prettyProductName();
     obj["arch"] = QSysInfo::currentCpuArchitecture();
     obj["qtVersion"] = QString::fromLatin1(qVersion());
@@ -585,4 +612,152 @@ QString SettingsBridge::cpuTierDetected() const
     // The hardware-only answer, ignoring any saved or environment override, so
     // the settings page can show "detected: X" next to "in use: Y".
     return PerformanceProfile::tierKey(PerformanceProfile::detectTierFromHardware());
+}
+
+void SettingsBridge::setUiDensity(const QString &density)
+{
+    ThemeManager::instance().setUiDensity(density);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setOmniboxStyle(const QString &style)
+{
+    ThemeManager::instance().setOmniboxStyle(style);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setTabShape(const QString &shape)
+{
+    ThemeManager::instance().setTabShape(shape);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setFontScale(int percent)
+{
+    ThemeManager::instance().setFontScale(percent);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setTabHoverPreview(bool enabled)
+{
+    QSettings().setValue(QStringLiteral("browser/tabHoverPreview"), enabled);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setTabTearOffEnabled(bool enabled)
+{
+    QSettings().setValue(QStringLiteral("browser/tabTearOffEnabled"), enabled);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setAutoOpenDownloadFolder(bool enabled)
+{
+    QSettings().setValue(QStringLiteral("downloads/autoOpenFolder"), enabled);
+    emit settingsChanged();
+}
+
+void SettingsBridge::resetCustomization()
+{
+    ThemeManager::instance().setUiDensity(QStringLiteral("comfortable"));
+    ThemeManager::instance().setOmniboxStyle(QStringLiteral("pill"));
+    ThemeManager::instance().setTabShape(QStringLiteral("rounded"));
+    ThemeManager::instance().setFontScale(100);
+    ThemeManager::instance().setAccentColor(QColor(QStringLiteral("#2d7ff9")));
+    QSettings settings;
+    settings.setValue(QStringLiteral("browser/tabHoverPreview"), true);
+    settings.setValue(QStringLiteral("browser/tabTearOffEnabled"), true);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsEnabled(bool enabled)
+{
+    QSettings().setValue(QStringLiteral("notifications/enabled"), enabled);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsDoNotDisturb(bool dnd)
+{
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter()) {
+            np->setDoNotDisturb(dnd);
+            emit settingsChanged();
+            return;
+        }
+    }
+    QSettings().setValue(QStringLiteral("notifications/doNotDisturb"), dnd);
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsPosition(const QString &pos)
+{
+    const QString norm = pos.trimmed().toLower();
+    const QString valid = (norm == "bottom-left" || norm == "top-right" || norm == "top-left")
+        ? norm : QStringLiteral("bottom-right");
+    QSettings().setValue(QStringLiteral("notifications/position"), valid);
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter())
+            np->restyle();
+    }
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsDurationSec(int sec)
+{
+    QSettings().setValue(QStringLiteral("notifications/durationSec"), qBound(2, sec, 30));
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsDeliveryMode(const QString &mode)
+{
+    const QString norm = mode.trimmed().toLower();
+    const QString valid = (norm == "both" || norm == "background" || norm == "in-app")
+        ? norm : QStringLiteral("system");
+    QSettings s;
+    s.setValue(QStringLiteral("notifications/deliveryMode"), valid);
+    s.setValue(QStringLiteral("notifications/osDelivery"), valid != QLatin1String("in-app"));
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter())
+            np->setHost(mw);
+    }
+    emit settingsChanged();
+}
+
+void SettingsBridge::setNotificationsOsDelivery(bool enabled)
+{
+    setNotificationsDeliveryMode(enabled ? QStringLiteral("system") : QStringLiteral("in-app"));
+}
+
+void SettingsBridge::sendTestNotification()
+{
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter())
+            np->sendTestNotification();
+    }
+}
+
+void SettingsBridge::clearNotificationHistory()
+{
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter())
+            np->clearHistory();
+    }
+}
+
+QString SettingsBridge::notificationHistoryJson() const
+{
+    QJsonArray arr;
+    if (auto *mw = qobject_cast<MainWindow *>(m_parentWidget)) {
+        if (NotificationPresenter *np = mw->notificationPresenter()) {
+            for (const NotificationEntry &entry : np->history()) {
+                QJsonObject o;
+                o["title"] = entry.title;
+                o["message"] = entry.message;
+                o["source"] = entry.source;
+                o["time"] = entry.timestamp.toString(QStringLiteral("HH:mm"));
+                o["read"] = entry.read;
+                arr.append(o);
+            }
+        }
+    }
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
 }

@@ -50,6 +50,34 @@ function __lbExtInitChannel() {
             });
         });
 
+        __lbExtBridge.messageReceivedWithId.connect(function (extId, senderContextId, requestId, messageJson) {
+            var api = __lbExtRegistry[extId];
+            if (!api || senderContextId === api.__contextId) return;
+            var message;
+            try { message = JSON.parse(messageJson); } catch (e) { message = messageJson; }
+            var responded = false;
+            function sendResponse(resp) {
+                if (responded) return;
+                responded = true;
+                var encoded = resp === undefined ? "null" : JSON.stringify(resp);
+                __lbExtBridge.runtimeSendResponse(extId, requestId, encoded);
+            }
+            (api.__onMessageListeners || []).forEach(function (fn) {
+                try { fn(message, { id: extId }, sendResponse); } catch (e) { /* listener error, ignore */ }
+            });
+        });
+
+        __lbExtBridge.messageResponse.connect(function (extId, requestId, responseJson) {
+            var api = __lbExtRegistry[extId];
+            if (!api || !api.__pendingMessages) return;
+            var cb = api.__pendingMessages[requestId];
+            if (!cb) return;
+            delete api.__pendingMessages[requestId];
+            var parsed;
+            try { parsed = JSON.parse(responseJson); } catch (e) { parsed = undefined; }
+            cb(parsed);
+        });
+
         __lbExtBridge.scriptExecuted.connect(function (extId, contextId, requestId, resultJson) {
             var api = __lbExtRegistry[extId];
             if (!api || contextId !== api.__contextId) return;
@@ -66,6 +94,30 @@ function __lbExtInitChannel() {
             if (!api) return;
             (api.__onAlarmListeners || []).forEach(function (fn) {
                 try { fn({ name: name }); } catch (e) { /* listener error, ignore */ }
+            });
+        });
+
+        __lbExtBridge.contextMenuClicked.connect(function (extId, menuItemId, infoJson) {
+            var api = __lbExtRegistry[extId];
+            if (!api) return;
+            var info;
+            try { info = JSON.parse(infoJson); } catch (e) { info = {}; }
+            info.menuItemId = menuItemId;
+            (api.__onContextMenuClickedListeners || []).forEach(function (fn) {
+                try { fn(info, { url: info.pageUrl || "" }); } catch (e) { /* listener error */ }
+            });
+        });
+
+        __lbExtBridge.webNavigationEvent.connect(function (eventName, detailsJson) {
+            var details;
+            try { details = JSON.parse(detailsJson); } catch (e) { details = {}; }
+            Object.keys(__lbExtRegistry).forEach(function (extId) {
+                var api = __lbExtRegistry[extId];
+                var listeners = api && api.__webNavListeners && api.__webNavListeners[eventName];
+                if (!listeners) return;
+                listeners.forEach(function (fn) {
+                    try { fn(details); } catch (e) { /* listener error */ }
+                });
             });
         });
 
@@ -128,19 +180,46 @@ function __lbExtGetAPI(extId, manifest, contextId) {
     var api = {
         __contextId: contextId,
         __onMessageListeners: [],
+        __onInstalledListeners: [],
         __onAlarmListeners: [],
+        __onContextMenuClickedListeners: [],
+        __webNavListeners: {
+            onBeforeNavigate: [],
+            onCommitted: [],
+            onCompleted: [],
+            onErrorOccurred: []
+        },
         __pendingScripts: {},
+        __pendingMessages: {},
         runtime: {
             id: extId,
             getManifest: function () { return manifest; },
+            getURL: function (path) {
+                var base = (manifest && manifest.__rootUrl) || "";
+                var rel = String(path || "").replace(/^\/+/, "");
+                return base + rel;
+            },
             sendMessage: function (message, callback) {
                 __lbExtRunOrQueue(function () {
-                    __lbExtBridge.runtimeSendMessage(extId, contextId, JSON.stringify(message));
-                    if (callback) callback();
+                    if (typeof callback === "function") {
+                        var reqId = __lbExtNextRequestId();
+                        api.__pendingMessages[reqId] = callback;
+                        __lbExtBridge.runtimeSendMessageWithId(extId, contextId, reqId, JSON.stringify(message));
+                    } else {
+                        __lbExtBridge.runtimeSendMessage(extId, contextId, JSON.stringify(message));
+                    }
                 });
             },
             onMessage: {
                 addListener: function (fn) { api.__onMessageListeners.push(fn); }
+            },
+            onInstalled: {
+                addListener: function (fn) { api.__onInstalledListeners.push(fn); }
+            },
+            __dispatchInstalled: function (details) {
+                (api.__onInstalledListeners || []).forEach(function (fn) {
+                    try { fn(details || { reason: "install" }); } catch (e) { /* listener error */ }
+                });
             }
         },
         storage: {
@@ -202,8 +281,13 @@ function __lbExtGetAPI(extId, manifest, contextId) {
             // side documents for runtime messaging in general.
             sendMessage: function (tabId, message, callback) {
                 __lbExtRunOrQueue(function () {
-                    __lbExtBridge.runtimeSendMessage(extId, contextId, JSON.stringify(message));
-                    if (callback) callback();
+                    if (typeof callback === "function") {
+                        var reqId = __lbExtNextRequestId();
+                        api.__pendingMessages[reqId] = callback;
+                        __lbExtBridge.runtimeSendMessageWithId(extId, contextId, reqId, JSON.stringify(message));
+                    } else {
+                        __lbExtBridge.runtimeSendMessage(extId, contextId, JSON.stringify(message));
+                    }
                 });
             }
         };
@@ -265,6 +349,131 @@ function __lbExtGetAPI(extId, manifest, contextId) {
             },
             onAlarm: {
                 addListener: function (fn) { api.__onAlarmListeners.push(fn); }
+            }
+        };
+    }
+
+    // chrome.notifications — gated by "notifications" manifest permission.
+    if (has("notifications")) {
+        api.notifications = {
+            create: function (notificationId, options, callback) {
+                if (typeof notificationId === "object") {
+                    callback = options;
+                    options = notificationId;
+                    notificationId = "";
+                }
+                options = options || {};
+                var id = notificationId || __lbExtNextRequestId();
+                __lbExtRunOrQueue(function () {
+                    __lbExtBridge.notificationsCreate(
+                        extId, id, options.title || "", options.message || "");
+                    if (callback) callback(id);
+                });
+            },
+            clear: function (notificationId, callback) {
+                if (callback) callback(true);
+            }
+        };
+    }
+
+    // chrome.declarativeNetRequest — gated by "declarativeNetRequest" or
+    // "declarativeNetRequestWithHostAccess".
+    if (has("declarativeNetRequest") || has("declarativeNetRequestWithHostAccess")) {
+        api.declarativeNetRequest = {
+            updateDynamicRules: function (options, callback) {
+                options = options || {};
+                var removeIds = JSON.stringify(options.removeRuleIds || []);
+                var addRules = JSON.stringify(options.addRules || []);
+                __lbExtRunOrQueue(function () {
+                    __lbExtBridge.dnrUpdateDynamicRules(extId, removeIds, addRules);
+                    if (callback) callback();
+                });
+            },
+            getDynamicRules: function (callback) {
+                __lbExtRunOrQueue(function () {
+                    var rules = JSON.parse(__lbExtBridge.dnrGetDynamicRules(extId));
+                    if (callback) callback(rules);
+                });
+            }
+        };
+    }
+
+    // chrome.cookies — gated by "cookies" + host_permissions (enforced in C++).
+    if (has("cookies")) {
+        api.cookies = {
+            get: function (details, callback) {
+                __lbExtRunOrQueue(function () {
+                    var c = JSON.parse(__lbExtBridge.cookiesGet(extId, JSON.stringify(details || {})));
+                    if (callback) callback(c);
+                });
+            },
+            getAll: function (details, callback) {
+                __lbExtRunOrQueue(function () {
+                    var list = JSON.parse(__lbExtBridge.cookiesGetAll(extId, JSON.stringify(details || {})));
+                    if (callback) callback(list);
+                });
+            },
+            set: function (details, callback) {
+                __lbExtRunOrQueue(function () {
+                    var c = JSON.parse(__lbExtBridge.cookiesSet(extId, JSON.stringify(details || {})));
+                    if (callback) callback(c);
+                });
+            },
+            remove: function (details, callback) {
+                __lbExtRunOrQueue(function () {
+                    var res = JSON.parse(__lbExtBridge.cookiesRemove(extId, JSON.stringify(details || {})));
+                    if (callback) callback(res);
+                });
+            }
+        };
+    }
+
+    // chrome.contextMenus — gated by "contextMenus".
+    if (has("contextMenus")) {
+        api.contextMenus = {
+            create: function (createProperties, callback) {
+                var props = createProperties || {};
+                var id = String(props.id || __lbExtNextRequestId());
+                var title = String(props.title || "");
+                var contexts = JSON.stringify(props.contexts || ["page"]);
+                __lbExtRunOrQueue(function () {
+                    __lbExtBridge.contextMenusCreate(extId, id, title, contexts);
+                    if (callback) callback();
+                });
+                return id;
+            },
+            remove: function (menuItemId, callback) {
+                __lbExtRunOrQueue(function () {
+                    __lbExtBridge.contextMenusRemove(extId, String(menuItemId || ""));
+                    if (callback) callback();
+                });
+            },
+            removeAll: function (callback) {
+                __lbExtRunOrQueue(function () {
+                    __lbExtBridge.contextMenusRemoveAll(extId);
+                    if (callback) callback();
+                });
+            },
+            onClicked: {
+                addListener: function (fn) { api.__onContextMenuClickedListeners.push(fn); }
+            }
+        };
+    }
+
+    // chrome.webNavigation — gated by "webNavigation".
+    if (has("webNavigation")) {
+        api.webNavigation = {
+            onBeforeNavigate: {
+                addListener: function (fn) { api.__webNavListeners.onBeforeNavigate.push(fn); }
+            },
+            onCommitted: {
+                addListener: function (fn) { api.__webNavListeners.onCommitted.push(fn); }
+            },
+            onCompleted: {
+                addListener: function (fn) { api.__webNavListeners.onCompleted.push(fn); }
+            },
+            onErrorOccurred: {
+                addListener: function (fn) { api.__webNavListeners.onErrorOccurred.push(fn); }
             }
         };
     }
